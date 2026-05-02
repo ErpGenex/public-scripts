@@ -49,6 +49,9 @@ check_os() {
 
 check_os
 
+os_version=$(lsb_release -rs)
+os_name=$(lsb_release -is)
+
 OS="$(uname)"
 case $OS in
   'Linux')
@@ -84,12 +87,16 @@ ask_twice() {
             read -rsp "Confirm password: " val2
             echo >&2
         else
-            read -rp "Confirm password: " val2
+            read -rp "Confirm: " val2
             echo >&2
         fi
 
         if [ "$val1" = "$val2" ]; then
-            printf "${GREEN}Password confirmed${NC}\n" >&2
+            if [ "$secret" = "true" ]; then
+                printf "${GREEN}Password confirmed${NC}\n" >&2
+            else
+                printf "${GREEN}Confirmed${NC}\n" >&2
+            fi
             echo "$val1"
             break
         else
@@ -146,7 +153,7 @@ check_existing_installations() {
         "/var/www/$bench_name"
     )
     
-    echo -e "${YELLOW}Checking for existing ERPNext installations...${NC}"
+    echo -e "${YELLOW}Checking for existing Frappe bench installations...${NC}"
     
     for path in "${search_paths[@]}"; do
         if [[ -d "$path" ]] && [[ -f "$path/apps/frappe/frappe/__init__.py" ]]; then
@@ -167,14 +174,14 @@ check_existing_installations() {
     
     if [[ ${#existing_installations[@]} -gt 0 ]]; then
         echo ""
-        echo -e "${RED}⚠️  EXISTING ERPNEXT INSTALLATION(S) DETECTED ⚠️${NC}"
+        echo -e "${RED}⚠️  EXISTING FRAPPE BENCH INSTALLATION(S) DETECTED ⚠️${NC}"
         echo ""
-        echo -e "${YELLOW}Found the following ERPNext installation(s):${NC}"
+        echo -e "${YELLOW}Found the following bench installation(s):${NC}"
         for info in "${installation_paths[@]}"; do
             echo -e "${LIGHT_BLUE}• $info${NC}"
         done
         echo ""
-        echo -e "${RED}WARNING: Installing different ERPNext versions on the same server can cause:${NC}"
+        echo -e "${RED}WARNING: Installing different Frappe bench versions on the same server can cause:${NC}"
         echo -e "${YELLOW}• Port conflicts (Redis, Node.js services)${NC}"
         echo -e "${YELLOW}• Dependency version conflicts${NC}"
         echo -e "${YELLOW}• Supervisor configuration conflicts${NC}"
@@ -199,7 +206,7 @@ check_existing_installations() {
             echo -e "${RED}You've been warned about potential conflicts!${NC}"
         fi
     else
-        echo -e "${GREEN}✓ No existing ERPNext installations found.${NC}"
+        echo -e "${GREEN}✓ No existing bench installations found.${NC}"
     fi
 }
 
@@ -270,11 +277,11 @@ detect_best_branch() {
     return 0
 }
 
-echo -e "${LIGHT_BLUE}Welcome to the ERPNext Installer...${NC}"
+echo -e "${LIGHT_BLUE}Welcome to the ErpGenex installer...${NC}"
 echo -e "\n"
 sleep 3
 
-echo -e "${YELLOW}Please enter the number of the corresponding ERPNext version you wish to install:${NC}"
+echo -e "${YELLOW}Choose the Frappe bench branch / version to install:${NC}"
 
 versions=("Version 13" "Version 14" "Version 15" "Version 16" "Develop")
 select version_choice in "${versions[@]}"; do
@@ -331,25 +338,36 @@ fi
 sleep 2
 
 #
-# ─── STACK: ERPNext vs ErpGenex (free Omnexa apps, no ERPNext) ───────────────────────
+# ─── STACK: ErpGenex product (ERPGENEX) vs Omnexa free apps only ──────────────────────
 #
+ERPGENEX_ORG="${ERPGENEX_ORG:-https://github.com/ErpGenex}"
+ERPGENEX_BRANCH="${ERPGENEX_BRANCH:-develop}"
+ERPGENEX_APP="${ERPGENEX_APP:-ERPGENEX}"
+ERPGENEX_PRODUCT_URL="${ERPGENEX_PRODUCT_URL:-${ERPGENEX_ORG}/${ERPGENEX_APP}.git}"
+
 echo ""
 echo -e "${LIGHT_BLUE}────────────────────────────────────────────────────────────${NC}"
 echo -e "${YELLOW}Stack selection${NC}"
-echo -e "  ${GREEN}1${NC}) ERPNext — install ERPNext on the site (classic behaviour below)"
-echo -e "  ${GREEN}2${NC}) ErpGenex — skip ERPNext; Frappe + free Omnexa apps from GitHub ErpGenex"
+echo -e "  ${GREEN}1${NC}) ErpGenex product — install ${ERPGENEX_APP} on the site (from ErpGenex GitHub)"
+echo -e "  ${GREEN}2${NC}) Omnexa free stack — no ERPGENEX product app; Frappe + free Omnexa apps from GitHub ErpGenex"
 echo -e "${LIGHT_BLUE}────────────────────────────────────────────────────────────${NC}"
 read -p "Choose 1 or 2 (default: 2): " deployment_choice
 deployment_choice=${deployment_choice:-2}
 case "${deployment_choice}" in
-    1) PRODUCT_STACK="erpnext" ;;
-    *) PRODUCT_STACK="erpgenex" ;;
+    1) PRODUCT_STACK="with_erpgenex" ;;
+    *) PRODUCT_STACK="omnexa_free" ;;
 esac
-echo -e "${GREEN}Selected stack: ${PRODUCT_STACK}${NC}"
+case "${PRODUCT_STACK}" in
+    with_erpgenex)
+        echo -e "${GREEN}Selected stack: ErpGenex product (optional install of ${ERPGENEX_APP} app below).${NC}"
+        ;;
+    *)
+        echo -e "${GREEN}Selected stack: Omnexa free apps (${ERPGENEX_APP} product app will not be installed).${NC}"
+        ;;
+esac
 
-# Git URLs / branch for ErpGenex apps (override with env: ERPGENEX_ORG, ERPGENEX_BRANCH)
-ERPGENEX_ORG="${ERPGENEX_ORG:-https://github.com/ErpGenex}"
-ERPGENEX_BRANCH="${ERPGENEX_BRANCH:-develop}"
+bench_name="${bench_name:-frappe-bench}"
+
 # Order matches omnexa_core docs: NEW_SITE_AND_FREE_APPS_INSTALL.md (required_apps)
 ERPGENEX_FREE_APPS=(
     omnexa_core
@@ -393,7 +411,7 @@ if [[ "$bench_version" != "version-15" && "$bench_version" != "version-16" && "$
         exit 1
     elif [[ "$(lsb_release -si)" == "Ubuntu" && "$(lsb_release -rs)" > "22.04" ]]; then
         echo -e "${RED}Your Ubuntu version is not supported for $version_choice.${NC}"
-        echo -e "${YELLOW}ERPNext v13/v14 only support Ubuntu up to 22.04. Please use ERPNext v15/v16 for Ubuntu 24.04.${NC}"
+        echo -e "${YELLOW}Frappe v13/v14 benches are only tested on Ubuntu up to 22.04. Use v15/v16 for Ubuntu 24.04.${NC}"
         exit 1
     elif [[ "$(lsb_release -si)" == "Debian" && "$(lsb_release -rs)" > "11" ]]; then
         echo -e "${YELLOW}Warning: Your Debian version is above the tested range for $version_choice, but we'll continue.${NC}"
@@ -403,7 +421,7 @@ fi
 
 check_os
 
-cd "$(sudo -u $USER echo $HOME)"
+cd "$HOME" || exit 1
 
 #
 # ─── SQL ROOT PASSWORD PROMPT ─────────────────────────────────────────────────────────
@@ -493,7 +511,7 @@ if [[ "$bench_version" == "version-16" ]]; then
 fi
 
 if [[ -z "$py_version" ]] || [[ "$py_major" -lt 3 ]] || [[ "$py_major" -eq 3 && "$py_minor" -lt "$required_python_minor" ]]; then
-    echo -e "${LIGHT_BLUE}It appears this instance does not meet the minimum Python version required for ERPNext ${version_choice} (Python${required_python_label})...${NC}"
+    echo -e "${LIGHT_BLUE}This system does not meet the minimum Python version for this bench (${version_choice}; Python ${required_python_label})...${NC}"
     sleep 2 
     echo -e "${YELLOW}Not to worry, we will sort it out for you${NC}"
     sleep 4
@@ -611,7 +629,6 @@ export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
 
 
-os_version=$(lsb_release -rs)
 if [[ "$bench_version" == "version-16" ]]; then
     nvm install 24
     nvm alias default 24
@@ -637,9 +654,7 @@ echo -e "${GREEN}Yarn v$(yarn --version) (Classic) installed globally.${NC}"
 sleep 2
 
 if [[ -z "$py_version" ]] || [[ "$py_major" -lt 3 ]] || [[ "$py_major" -eq 3 && "$py_minor" -lt "$required_python_minor" ]]; then
-    python3."${required_python_minor}" -m venv "$USER"
-    source "$USER/bin/activate"
-    nvm use default
+    export PATH="/usr/local/bin:${PATH}"
 fi
 
 #
@@ -671,7 +686,7 @@ sleep 1
 #
 # ─── ERPGENEX: fetch free apps (before new-site install-app) ─────────────────────────
 #
-if [[ "${PRODUCT_STACK}" == "erpgenex" ]]; then
+if [[ "${PRODUCT_STACK}" == "omnexa_free" ]]; then
     echo -e "${YELLOW}ErpGenex: fetching free apps from ${ERPGENEX_ORG} (branch ${ERPGENEX_BRANCH})...${NC}"
     cd "$HOME/$bench_name" || exit 1
     export NVM_DIR="$HOME/.nvm"
@@ -724,19 +739,23 @@ if [[ "$bench_version" == "version-15" || "$bench_version" == "version-16" || "$
 fi
 
 #
-# ─── ERPGENEX: uninstall ERPNext if present, then install free apps on new site ───────
+# ─── Omnexa free: remove bundled ERP/product apps if present, then install free apps ───
 #
-if [[ "${PRODUCT_STACK}" == "erpgenex" ]]; then
-    echo -e "${YELLOW}ErpGenex: preparing site ${site_name} (no ERPNext)...${NC}"
+if [[ "${PRODUCT_STACK}" == "omnexa_free" ]]; then
+    echo -e "${YELLOW}ErpGenex: preparing site ${site_name} (Omnexa free stack — no ${ERPGENEX_APP})...${NC}"
     cd "$HOME/$bench_name" || exit 1
     export NVM_DIR="$HOME/.nvm"
     [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
     nvm use default
 
-    if bench --site "$site_name" list-apps 2>/dev/null | grep -qx 'erpnext'; then
-        echo -e "${YELLOW}Removing ERPNext from site (per ErpGenex stack)...${NC}"
-        bench --site "$site_name" uninstall-app erpnext --yes --no-backup || true
-    fi
+    list_apps_out=$(bench --site "$site_name" list-apps 2>/dev/null || true)
+    for remove_app in erpnext "$ERPGENEX_APP"; do
+        if echo "$list_apps_out" | grep -Fxq "$remove_app"; then
+            echo -e "${YELLOW}Removing ${remove_app} from site (per Omnexa free stack)...${NC}"
+            bench --site "$site_name" uninstall-app "$remove_app" --yes --no-backup || true
+            list_apps_out=$(bench --site "$site_name" list-apps 2>/dev/null || true)
+        fi
+    done
 
     echo -e "${YELLOW}Setting omnexa_platform and installing free apps in dependency order...${NC}"
     bench --site "$site_name" set-config omnexa_platform erpgenex
@@ -761,25 +780,60 @@ if [[ "${PRODUCT_STACK}" == "erpgenex" ]]; then
     sleep 1
 fi
 
-if [[ "${PRODUCT_STACK}" == "erpnext" ]]; then
+if [[ "${PRODUCT_STACK}" == "with_erpgenex" ]]; then
     cd "$HOME/$bench_name" || exit 1
     export NVM_DIR="$HOME/.nvm"
     [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
     nvm use default
-    echo -e "${LIGHT_BLUE}Would you like to install ERPNext? (yes/no)${NC}"
-    read -p "Response: " erpnext_install
-    erpnext_install=$(echo "$erpnext_install" | tr '[:upper:]' '[:lower:]')
+    echo -e "${LIGHT_BLUE}Would you like to install ${ERPGENEX_APP} from ${ERPGENEX_PRODUCT_URL}? (yes/no)${NC}"
+    read -p "Response: " erpgenex_install_choice
+    erpgenex_install_choice=$(echo "$erpgenex_install_choice" | tr '[:upper:]' '[:lower:]')
 
-    case "$erpnext_install" in
+    case "$erpgenex_install_choice" in
         "yes"|"y")
             sleep 2
-            bench get-app erpnext --branch "$bench_version" && \
-            bench --site "$site_name" install-app erpnext
+            if bench get-app "$ERPGENEX_PRODUCT_URL" --branch "$bench_version"; then
+                bench --site "$site_name" install-app "$ERPGENEX_APP"
+            elif bench get-app "$ERPGENEX_PRODUCT_URL" --branch "$ERPGENEX_BRANCH"; then
+                bench --site "$site_name" install-app "$ERPGENEX_APP"
+            else
+                echo -e "${RED}bench get-app failed for ${ERPGENEX_APP}. Try another branch (env ERPGENEX_BRANCH) or install manually.${NC}"
+            fi
             sleep 1
             ;;
     esac
 else
-    echo -e "${GREEN}ErpGenex stack selected — ERPNext install prompt skipped.${NC}"
+    echo -e "${GREEN}Omnexa free stack selected — ${ERPGENEX_APP} install prompt skipped.${NC}"
+fi
+
+#
+# omnexa_core setup wizard expects DocType "GL Account" from omnexa_accounting — ensure it is installed.
+#
+cd "$HOME/$bench_name" || exit 1
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+nvm use default
+if bench --site "$site_name" list-apps 2>/dev/null | grep -qx 'omnexa_core'; then
+    if ! bench --site "$site_name" list-apps 2>/dev/null | grep -qx 'omnexa_accounting'; then
+        echo -e "${YELLOW}omnexa_core is installed without omnexa_accounting (GL Account lives there). Fetching/installing omnexa_accounting...${NC}"
+        if [[ ! -d "apps/omnexa_accounting" ]]; then
+            if ! bench get-app "${ERPGENEX_ORG}/omnexa_accounting.git" --branch "$ERPGENEX_BRANCH"; then
+                bench get-app "${ERPGENEX_ORG}/omnexa_accounting.git" --branch "$bench_version" || true
+            fi
+        fi
+        if [[ -d "apps/omnexa_accounting" ]]; then
+            if bench --site "$site_name" install-app omnexa_accounting; then
+                bench --site "$site_name" migrate
+                bench --site "$site_name" clear-cache || true
+                echo -e "${GREEN}omnexa_accounting installed — you can continue the Setup Wizard.${NC}"
+            else
+                echo -e "${RED}install-app omnexa_accounting failed. On the server run:${NC}"
+                echo -e "${LIGHT_BLUE}  cd ~/${bench_name} && bench --site ${site_name} install-app omnexa_accounting && bench --site ${site_name} migrate${NC}"
+            fi
+        else
+            echo -e "${RED}apps/omnexa_accounting not found. Clone ${ERPGENEX_ORG}/omnexa_accounting.git then install + migrate.${NC}"
+        fi
+    fi
 fi
 
 # Remaining steps assume we are inside the bench directory.
@@ -928,7 +982,7 @@ case "$continue_prod" in
                     echo -e "${GREEN}Proceeding with additional apps installation...${NC}"
                     echo ""
                     if [[ "$bench_version" == "version-16" ]]; then
-                        echo -e "${YELLOW}⚠️  ERPNext v16 caveat:${NC}"
+                        echo -e "${YELLOW}⚠️  Frappe / bench v16 caveat:${NC}"
                         echo -e "${YELLOW}Apps not developed by Frappe are not tested on v16 yet. Install at your own risk.${NC}"
                         echo ""
                     fi
@@ -1173,7 +1227,7 @@ case "$continue_prod" in
                             if [ "${#display_names[@]}" -eq 0 ]; then
                                 if [[ "$bench_version" == "version-15" || "$bench_version" == "version-16" || "$bench_version" == "develop" ]]; then
                                     echo -e "${RED}No apps with pyproject.toml found that are compatible with $bench_version.${NC}"
-                                    echo -e "${YELLOW}ERPNext v15/v16/develop requires apps to have pyproject.toml files.${NC}"
+                                    echo -e "${YELLOW}v15/v16/develop benches expect apps to ship a pyproject.toml.${NC}"
                                 else
                                     echo -e "${RED}No valid Frappe apps found in awesome-frappe README.${NC}"
                                 fi
@@ -1282,14 +1336,14 @@ case "$continue_prod" in
                                         download_success=false
                                         
                                         echo -e "${YELLOW}🔽 Downloading from branch '$best_branch'...${NC}"
-                                        if bench get-app "$selected_url" --branch "$best_branch" --skip-assets 2>/tmp/bench_error_$.log; then
+                                        if bench get-app "$selected_url" --branch "$best_branch" --skip-assets 2>/tmp/bench_error_$$.log; then
                                             download_success=true
                                             echo -e "${GREEN}✅ Successfully downloaded \"$selected_display_name\" from branch '$best_branch'.${NC}"
                                         else
                                             echo -e "${RED}❌ Failed to download from branch '$best_branch'.${NC}"
-                                            if [[ -f /tmp/bench_error_$.log ]]; then
+                                            if [[ -f /tmp/bench_error_$$.log ]]; then
                                                 echo -e "${LIGHT_BLUE}Error details:${NC}"
-                                                tail -2 /tmp/bench_error_$.log
+                                                tail -2 /tmp/bench_error_$$.log
                                             fi
                                         fi
                                         
@@ -1370,19 +1424,19 @@ case "$continue_prod" in
                                             
                                             if [[ "$app_installed" == false ]]; then
                                                 echo -e "${RED}✗ Failed to install \"$selected_display_name\" after trying all strategies.${NC}"
-                                                echo -e "${YELLOW}This app may have compatibility issues with ERPNext $bench_version or missing dependencies.${NC}"
+                                                echo -e "${YELLOW}This app may be incompatible with bench $bench_version or missing dependencies.${NC}"
                                                 installation_errors+=("$selected_display_name (branch: $best_branch): Installation failed (compatibility/dependency issues)")
                                             fi
                                             
-                                            rm -f /tmp/bench_error_$.log
+                                            rm -f /tmp/bench_error_$$.log
                                         else
                                             if [[ -d "apps/$selected_repo" ]]; then
                                                 echo -e "${YELLOW}⚠ App was cloned but failed during pip install phase.${NC}"
-                                                echo -e "${RED}✗ \"$selected_display_name\" has dependency/compatibility issues with ERPNext $bench_version.${NC}"
+                                                echo -e "${RED}✗ \"$selected_display_name\" has dependency/compatibility issues with bench $bench_version.${NC}"
                                                 
-                                                if [[ -f /tmp/bench_error_$.log ]]; then
+                                                if [[ -f /tmp/bench_error_$$.log ]]; then
                                                     echo -e "${LIGHT_BLUE}Error details:${NC}"
-                                                    tail -3 /tmp/bench_error_$.log | grep -E "(ERROR|Failed|returned non-zero)" || echo "Check app requirements and compatibility."
+                                                    tail -3 /tmp/bench_error_$$.log | grep -E "(ERROR|Failed|returned non-zero)" || echo "Check app requirements and compatibility."
                                                 fi
                                                 
                                                 installation_errors+=("$selected_display_name (branch: $best_branch): Dependency/compatibility issues")
@@ -1391,7 +1445,7 @@ case "$continue_prod" in
                                                 installation_errors+=("$selected_display_name (branch: $best_branch): Git clone failed")
                                             fi
                                             
-                                            rm -f /tmp/bench_error_$.log
+                                            rm -f /tmp/bench_error_$$.log
                                         fi
                                         
                                         echo -e "\n${LIGHT_BLUE}────────────────────────────────────────${NC}\n"
@@ -1415,7 +1469,7 @@ case "$continue_prod" in
                                             echo -e "  ${RED}✗${NC} $error"
                                         done
                                         echo ""
-                                        echo -e "${YELLOW}Note: Some apps may not be compatible with ERPNext $bench_version${NC}"
+                                        echo -e "${YELLOW}Note: Some apps may not be compatible with bench $bench_version${NC}"
                                         echo -e "${YELLOW}or may require specific dependencies that are not installed.${NC}"
                                     fi
 
@@ -1488,22 +1542,20 @@ case "$continue_prod" in
                 ;;
         esac
 
-        if [[ -z "$py_version" ]] || [[ "$py_major" -lt 3 ]] || [[ "$py_major" -eq 3 && "$py_minor" -lt "$required_python_minor" ]]; then
-            deactivate
+        if [[ -n "${VIRTUAL_ENV:-}" ]] && type deactivate &>/dev/null; then
+            deactivate || true
         fi
 
         echo -e "${GREEN}--------------------------------------------------------------------------------"
-        if [[ "${PRODUCT_STACK}" == "erpgenex" ]]; then
+        if [[ "${PRODUCT_STACK}" == "omnexa_free" ]]; then
             echo -e "Congratulations! You have successfully installed ErpGenex (Frappe + free Omnexa apps) on $version_choice."
             echo -e "Open https://$site_name (with SSL + FQDN) or http://$server_ip to begin."
-            echo -e "Product stack: ErpGenex — ERPNext was not installed on this site."
+            echo -e "Product stack: Omnexa free — ${ERPGENEX_APP} product app was not installed on this site."
         else
-            echo -e "Congratulations! You have successfully installed ERPNext $version_choice."
-            echo -e "You can start using your new ERPNext installation by visiting https://$site_name"
-            echo -e "(if you have enabled SSL and used a Fully Qualified Domain Name"
-            echo -e "during installation) or http://$server_ip to begin."
-            echo -e "Install additional apps as required. Visit https://docs.erpnext.com for Documentation."
-            echo -e "Enjoy using ERPNext!"
+            echo -e "Congratulations! You have successfully installed the ErpGenex stack ($version_choice)."
+            echo -e "Open https://$site_name (with SSL + FQDN) or http://$server_ip to begin."
+            echo -e "If you installed ${ERPGENEX_APP}, it is on this site; add other apps as needed."
+            echo -e "Frappe docs: https://frappeframework.com"
         fi
         echo -e "--------------------------------------------------------------------------------${NC}"
         ;;
@@ -1525,14 +1577,12 @@ case "$continue_prod" in
         sleep 5
 
         echo -e "${GREEN}-----------------------------------------------------------------------------------------------"
-        if [[ "${PRODUCT_STACK}" == "erpgenex" ]]; then
-            echo -e "Congratulations! You have successfully installed Frappe and ErpGenex (free Omnexa apps) — $version_choice development environment."
-            echo -e "Run bench start, then open http://$server_ip:8000 (ErpGenex stack; no ERPNext on site)."
+        if [[ "${PRODUCT_STACK}" == "omnexa_free" ]]; then
+            echo -e "Congratulations! Frappe + Omnexa free apps — $version_choice development environment."
+            echo -e "Run bench start, then open http://$server_ip:8000 (no ${ERPGENEX_APP} product app on site)."
         else
-            echo -e "Congratulations! You have successfully installed Frappe and ERPNext $version_choice Development Environment."
-            echo -e "Start your instance by running bench start to start your server and visiting http://$server_ip:8000"
-            echo -e "Install additional apps as required. Visit https://frappeframework.com for Developer Documentation."
-            echo -e "Enjoy development with Frappe!"
+            echo -e "Congratulations! Frappe bench ($version_choice) — ErpGenex product stack."
+            echo -e "Run bench start and open http://$server_ip:8000 — see https://frappeframework.com for developer docs."
         fi
         echo -e "-----------------------------------------------------------------------------------------------${NC}"
         ;;
