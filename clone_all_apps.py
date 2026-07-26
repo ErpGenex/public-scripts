@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""
+ERPGenex - Clone or replace all target apps from GitHub.
+
+The script prompts once for GitHub credentials, discovers the target
+repositories from the configured organization, and then force-refreshes the
+local checkouts so the server matches GitHub as closely as possible.
+"""
+
+from __future__ import annotations
+
+import atexit
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+BENCH_DIR = Path("/home/frappeuser/frappe-bench")
+GITHUB_ORG = os.environ.get("GITHUB_ORG", "ErpGenEx")
+SITE_NAME = os.environ.get("BENCH_SITE", "erpgenex.local.site")
+DEFAULT_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
+EXCLUDED_REPOS = {"demo-repository", "documants", "public-scripts"}
+
+ASKPASS_SCRIPT = None
+
+
+def log(message: str) -> None:
+	print(message, flush=True)
+
+
+def short_error(result: subprocess.CompletedProcess[str]) -> str:
+	text = (result.stderr or result.stdout or "").strip()
+	if not text:
+		return "unknown error"
+	lines = [line.strip() for line in text.splitlines() if line.strip()]
+	return lines[-1] if lines else "unknown error"
+
+
+def prompt_github_login() -> tuple[str, str]:
+	username = os.environ.get("GITHUB_USERNAME", "").strip()
+	token = os.environ.get("GITHUB_TOKEN", "").strip()
+
+	if not username:
+		username = input("GitHub username: ").strip()
+	if not username:
+		raise SystemExit("GitHub username is required.")
+
+	if not token:
+		import getpass
+
+		token = getpass.getpass("GitHub personal access token: ").strip()
+	if not token:
+		raise SystemExit("GitHub token is required.")
+
+	return username, token
+
+
+def parse_args() -> argparse.Namespace:
+	parser = argparse.ArgumentParser(description="Clone or replace all target repositories from a GitHub organization.")
+	parser.add_argument("--org", default=GITHUB_ORG, help="GitHub organization to clone from.")
+	parser.add_argument("--site", default=SITE_NAME, help="Bench site to migrate and clear cache.")
+	parser.add_argument(
+		"--test-dir",
+		type=Path,
+		default=None,
+		help="Clone repositories into this directory instead of apps/ for a safe download test.",
+	)
+	parser.add_argument(
+		"--apps-only",
+		action="store_true",
+		help="Only clone/update apps and skip bench build/migrate/restart steps.",
+	)
+	return parser.parse_args()
+
+
+def setup_git_auth(username: str, token: str) -> dict[str, str]:
+	global ASKPASS_SCRIPT
+
+	env = os.environ.copy()
+	env["GITHUB_USERNAME"] = username
+	env["GITHUB_TOKEN"] = token
+	env["GIT_TERMINAL_PROMPT"] = "0"
+
+	askpass_fd, askpass_path = tempfile.mkstemp(prefix="erpgenex-git-askpass-", suffix=".sh")
+	os.close(askpass_fd)
+	Path(askpass_path).write_text(
+		"#!/bin/sh\n"
+		'case "$1" in\n'
+		'    *Username*|*username*)\n'
+		'        printf \'%s\\n\' "$GITHUB_USERNAME"\n'
+		'        ;;\n'
+		'    *Password*|*password*|*Token*|*token*)\n'
+		'        printf \'%s\\n\' "$GITHUB_TOKEN"\n'
+		'        ;;\n'
+		'    *)\n'
+		'        printf \'%s\\n\' "$GITHUB_TOKEN"\n'
+		'        ;;\n'
+		"esac\n",
+		encoding="utf-8",
+	)
+	os.chmod(askpass_path, 0o700)
+
+	ASKPASS_SCRIPT = askpass_path
+	env["GIT_ASKPASS"] = askpass_path
+	env["SSH_ASKPASS"] = askpass_path
+	return env
+
+
+def cleanup_askpass() -> None:
+	global ASKPASS_SCRIPT
+	if ASKPASS_SCRIPT:
+		try:
+			Path(ASKPASS_SCRIPT).unlink(missing_ok=True)
+		finally:
+			ASKPASS_SCRIPT = None
+
+
+atexit.register(cleanup_askpass)
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+	return subprocess.run(
+		cmd,
+		cwd=str(cwd) if cwd else None,
+		env=env,
+		check=False,
+		text=True,
+		capture_output=True,
+	)
+
+
+def repo_url_for_app(org: str, repo: str) -> str:
+	return f"https://github.com/{org}/{repo}.git"
+
+
+def get_repo_branch(repo: dict) -> str:
+	branch = repo.get("default_branch") or DEFAULT_BRANCH
+	if not isinstance(branch, str) or not branch.strip():
+		return DEFAULT_BRANCH
+	return branch.strip()
+
+
+def github_api_request(url: str, token: str) -> list[dict]:
+	request = urllib.request.Request(
+		url,
+		headers={
+			"Authorization": f"Bearer {token}",
+			"Accept": "application/vnd.github+json",
+			"X-GitHub-Api-Version": "2022-11-28",
+			"User-Agent": "ErpGenex-Clone-Script",
+		},
+	)
+	with urllib.request.urlopen(request, timeout=60) as response:
+		return json.loads(response.read().decode("utf-8"))
+
+
+def list_org_repos(org: str, token: str) -> list[dict]:
+	repos: list[dict] = []
+	page = 1
+	while True:
+		query = urllib.parse.urlencode(
+			{
+				"per_page": 100,
+				"type": "all",
+				"sort": "full_name",
+				"direction": "asc",
+				"page": page,
+			}
+		)
+		url = f"https://api.github.com/orgs/{org}/repos?{query}"
+		batch = github_api_request(url, token)
+		if not batch:
+			break
+		repos.extend(batch)
+		if len(batch) < 100:
+			break
+		page += 1
+	return repos
+
+
+def sync_existing_repo(org: str, repo: dict, env: dict[str, str], apps_root: Path) -> tuple[bool, str]:
+	app = repo["name"]
+	default_branch = get_repo_branch(repo)
+	repo_dir = apps_root / app
+	if not (repo_dir / ".git").is_dir():
+		log(f"Skipping {app} (not a git repository)")
+		return False, "not a git repository"
+
+	repo_url = repo_url_for_app(org, app)
+	check_origin = run(["git", "remote", "get-url", "origin"], cwd=repo_dir, env=env)
+	if check_origin.returncode != 0:
+		log(f"Attaching origin remote to existing checkout for {app}...")
+		add_origin = run(["git", "remote", "add", "origin", repo_url], cwd=repo_dir, env=env)
+		if add_origin.returncode != 0:
+			err = short_error(add_origin)
+			log(f"✗ Failed to attach origin for {app}: {err}")
+			return False, f"remote add failed: {err}"
+	else:
+		current_origin = (check_origin.stdout or "").strip()
+		if current_origin != repo_url:
+			log(f"Updating origin URL for {app}...")
+			set_origin = run(["git", "remote", "set-url", "origin", repo_url], cwd=repo_dir, env=env)
+			if set_origin.returncode != 0:
+				err = short_error(set_origin)
+				log(f"✗ Failed to update origin for {app}: {err}")
+				return False, f"remote set-url failed: {err}"
+
+	fetch = run(["git", "fetch", "--prune", "origin", default_branch], cwd=repo_dir, env=env)
+	if fetch.returncode != 0:
+		err = short_error(fetch)
+		log(f"✗ Failed to fetch {app}: {err}")
+		return False, f"fetch failed: {err}"
+
+	checkout = run(["git", "checkout", "-B", default_branch, f"origin/{default_branch}"], cwd=repo_dir, env=env)
+	if checkout.returncode != 0:
+		err = short_error(checkout)
+		log(f"✗ Failed to switch {app} to {default_branch}: {err}")
+		return False, f"checkout failed: {err}"
+
+	reset = run(["git", "reset", "--hard", f"origin/{default_branch}"], cwd=repo_dir, env=env)
+	if reset.returncode != 0:
+		err = short_error(reset)
+		log(f"✗ Failed to reset {app}: {err}")
+		return False, f"reset failed: {err}"
+
+	clean = run(["git", "clean", "-fdx"], cwd=repo_dir, env=env)
+	if clean.returncode != 0:
+		err = short_error(clean)
+		log(f"✗ Failed to clean {app}: {err}")
+		return False, f"clean failed: {err}"
+
+	log(f"✓ {app} updated successfully")
+	return True, ""
+
+
+def clone_repo(org: str, repo: dict, env: dict[str, str], apps_root: Path) -> tuple[bool, str]:
+	app = repo["name"]
+	default_branch = get_repo_branch(repo)
+	repo_dir = apps_root / app
+	repo_url = repo_url_for_app(org, app)
+
+	if repo_dir.is_dir() and (repo_dir / ".git").is_dir():
+		log(f"Updating {app} (already exists)...")
+		return sync_existing_repo(org, repo, env, apps_root)
+
+	if repo_dir.exists():
+		log(f"Removing existing {app} directory before fresh clone...")
+		shutil.rmtree(repo_dir)
+
+	log(f"Installing {app} using git clone...")
+	result = run(["git", "clone", "--branch", default_branch, "--single-branch", repo_url, str(repo_dir)], cwd=BENCH_DIR, env=env)
+	if result.returncode != 0:
+		err = short_error(result)
+		log(f"✗ Failed to install {app}: {err}")
+		return False, err
+
+	log(f"✓ {app} installed successfully")
+	return True, ""
+
+
+def ensure_target_repositories(org: str, token: str) -> dict[str, dict]:
+	try:
+		repos = list_org_repos(org, token)
+	except urllib.error.HTTPError as exc:
+		raise SystemExit(f"GitHub API request failed for organization {org}: {exc.code} {exc.reason}") from exc
+	except urllib.error.URLError as exc:
+		raise SystemExit(f"GitHub API request failed for organization {org}: {exc.reason}") from exc
+
+	repo_map = {
+		repo.get("name"): repo
+		for repo in repos
+		if isinstance(repo.get("name"), str) and repo["name"].lower() not in EXCLUDED_REPOS
+	}
+	if not repo_map:
+		raise SystemExit(f"No repositories were found in organization {org}. Check the organization name and token permissions.")
+	return repo_map
+
+
+def bench(cmd: list[str], *, cwd: Path = BENCH_DIR, env: dict[str, str] | None = None) -> None:
+	result = run(cmd, cwd=cwd, env=env)
+	if result.returncode != 0:
+		raise subprocess.CalledProcessError(result.returncode, cmd, result.stdout, result.stderr)
+
+
+def main() -> int:
+	args = parse_args()
+	org = args.org or GITHUB_ORG
+	site = args.site or SITE_NAME
+	test_dir = args.test_dir
+	apps_root = test_dir if test_dir is not None else (BENCH_DIR / "apps")
+	apps_only = args.apps_only or test_dir is not None
+
+	log("==========================================")
+	log("ERPGenex - Clone All Apps from GitHub")
+	log("==========================================")
+	log("Starting clone process...")
+	log("")
+	if test_dir is not None:
+		log(f"Test mode enabled. Cloning into: {test_dir}")
+		log("")
+
+	apps_root.mkdir(parents=True, exist_ok=True)
+	username, token = prompt_github_login()
+	env = setup_git_auth(username, token)
+	repo_map = ensure_target_repositories(org, token)
+	log(f"Found {len(repo_map)} repositories in organization {org}.")
+
+	os.chdir(BENCH_DIR)
+	failures: list[tuple[str, str]] = []
+	for app in sorted(repo_map):
+		repo = repo_map[app]
+		ok, error = clone_repo(org, repo, env, apps_root)
+		if not ok:
+			failures.append((app, error))
+		log("")
+
+	if apps_only:
+		if failures:
+			log("Failed repositories:")
+			for name, error in failures:
+				log(f"  - {name}: {error}")
+		if test_dir is not None:
+			log("Clone test completed successfully.")
+		else:
+			log("Clone completed successfully (apps-only).")
+		return 0
+
+	if failures:
+		log("One or more repositories failed to clone or update.")
+		log("Skipping bench build/migrate/restart to avoid a broken site state.")
+		log("Failed repositories:")
+		for name, error in failures:
+			log(f"  - {name}: {error}")
+		return 1
+
+	log("==========================================")
+	log("Building all apps...")
+	log("==========================================")
+	try:
+		bench(["bench", "build"], env=env)
+
+		log("")
+		log("==========================================")
+		log(f"Running migrations for {site}...")
+		log("==========================================")
+		bench(["bench", "--site", site, "migrate"], env=env)
+
+		log("")
+		log("==========================================")
+		log(f"Clearing cache for {site}...")
+		log("==========================================")
+		bench(["bench", "--site", site, "clear-cache"], env=env)
+
+		log("")
+		log("==========================================")
+		log("Restarting services...")
+		log("==========================================")
+		bench(["bench", "restart"], env=env)
+	except subprocess.CalledProcessError as exc:
+		message = (exc.stderr or exc.stdout or "bench command failed").strip().splitlines()[-1]
+		log(f"✗ {message}")
+		return exc.returncode or 1
+
+	log("")
+	log("==========================================")
+	log("Clone completed successfully!")
+	log("==========================================")
+	if failures:
+		log("Repositories with errors during clone/update:")
+		for name, error in failures:
+			log(f"  - {name}: {error}")
+	return 0
+
+
+if __name__ == "__main__":
+	raise SystemExit(main())
