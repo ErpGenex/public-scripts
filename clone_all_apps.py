@@ -46,6 +46,83 @@ EXCLUDED_REPOS = {
 	"documents",
 }
 
+# Fallback when GitHub API auth fails — matches ErpGenex org app repos.
+KNOWN_ERPGENEX_APPS = (
+	"erpgenex_demo_studio",
+	"erpgenex_legal",
+	"erpgenex_maintenance_core",
+	"erpgenex_property_mgmt",
+	"erpgenex_realestate_dev",
+	"erpgenex_realestate_sales",
+	"erpgenex_saas",
+	"erpgenex_theme_0426",
+	"omnexa_accounting",
+	"omnexa_agriculture",
+	"omnexa_ai_employee",
+	"omnexa_alm",
+	"omnexa_backup",
+	"omnexa_car_rental",
+	"omnexa_construction",
+	"omnexa_consumer_finance",
+	"omnexa_core",
+	"omnexa_credit_engine",
+	"omnexa_credit_risk",
+	"omnexa_customer_core",
+	"omnexa_edms",
+	"omnexa_education",
+	"omnexa_einvoice",
+	"omnexa_eng_document_control",
+	"omnexa_eng_platform_integrations",
+	"omnexa_eng_workflow_engine",
+	"omnexa_engineering_consulting",
+	"omnexa_experience",
+	"omnexa_factoring",
+	"omnexa_finance_engine",
+	"omnexa_fixed_assets",
+	"omnexa_healthcare",
+	"omnexa_hr",
+	"omnexa_intelligence_core",
+	"omnexa_leasing_finance",
+	"omnexa_manufacturing",
+	"omnexa_mortgage_finance",
+	"omnexa_n8n_bridge",
+	"omnexa_nursery",
+	"omnexa_operational_risk",
+	"omnexa_projects_pm",
+	"omnexa_reporting_compliance",
+	"omnexa_restaurant",
+	"omnexa_services",
+	"omnexa_setup_intelligence",
+	"omnexa_sme_microfinance",
+	"omnexa_sme_retail_finance",
+	"omnexa_statutory_audit",
+	"omnexa_theme_manager",
+	"omnexa_tourism",
+	"omnexa_trading",
+	"omnexa_user_academy",
+	"omnexa_vehicle_finance",
+)
+
+TOKEN_HELP = """
+GitHub token rejected (401 Unauthorized).
+
+Create a new token at: https://github.com/settings/tokens
+
+Classic PAT — enable scopes:
+  - repo
+  - read:org
+
+Fine-grained PAT — grant access to organization: ErpGenex
+
+Then on the external server:
+  export GITHUB_TOKEN=ghp_xxxx
+  bash public-scripts/update_external_server.sh
+
+Or login with GitHub CLI on the server:
+  gh auth login
+  bash public-scripts/update_external_server.sh
+""".strip()
+
 ASKPASS_SCRIPT = None
 
 
@@ -68,12 +145,56 @@ def get_current_branch(repo_dir: Path, env: dict[str, str]) -> str:
 	return (result.stdout or "").strip() or "HEAD"
 
 
-def prompt_github_login() -> tuple[str, str]:
+def try_gh_auth_token() -> str:
+	result = run(["gh", "auth", "token"])
+	if result.returncode != 0:
+		return ""
+	return (result.stdout or "").strip()
+
+
+def validate_github_token(token: str) -> bool:
+	if not token:
+		return False
+	request = urllib.request.Request(
+		"https://api.github.com/user",
+		headers={
+			"Authorization": f"Bearer {token}",
+			"Accept": "application/vnd.github+json",
+			"X-GitHub-Api-Version": "2022-11-28",
+			"User-Agent": "ErpGenex-Clone-Script",
+		},
+	)
+	try:
+		with urllib.request.urlopen(request, timeout=30) as response:
+			return 200 <= response.status < 300
+	except urllib.error.HTTPError as exc:
+		return exc.code != 401
+	except urllib.error.URLError:
+		return False
+
+
+def prompt_github_login(*, require_api: bool = True) -> tuple[str, str]:
 	username = os.environ.get("GITHUB_USERNAME", "").strip()
 	token = os.environ.get("GITHUB_TOKEN", "").strip()
 
-	if token and not username:
-		username = "x-access-token"
+	if token and (not require_api or validate_github_token(token)):
+		if not username:
+			username = "x-access-token"
+		return username, token
+
+	if token and require_api:
+		log("WARNING: GITHUB_TOKEN is set but GitHub rejected it (401). Trying gh auth token...")
+
+	gh_token = try_gh_auth_token()
+	if gh_token and validate_github_token(gh_token):
+		log("Using token from: gh auth token")
+		return username or "x-access-token", gh_token
+
+	if not token:
+		gh_token = try_gh_auth_token()
+		if gh_token and validate_github_token(gh_token):
+			log("Using token from: gh auth token")
+			return username or "x-access-token", gh_token
 
 	if not token:
 		import getpass
@@ -84,10 +205,16 @@ def prompt_github_login() -> tuple[str, str]:
 			raise SystemExit("GitHub username is required.")
 		token = getpass.getpass("GitHub personal access token: ").strip()
 	elif not username:
-		username = input("GitHub username: ").strip() or "x-access-token"
+		username = "x-access-token"
 
 	if not token:
 		raise SystemExit("GitHub token is required.")
+
+	if require_api and not validate_github_token(token):
+		raise SystemExit(TOKEN_HELP)
+
+	if not require_api and token and not validate_github_token(token):
+		log("WARNING: token may not work for private repos — continuing with --known-apps.")
 
 	return username, token
 
@@ -126,6 +253,11 @@ def parse_args() -> argparse.Namespace:
 		"--list-only",
 		action="store_true",
 		help="List organization repositories and exit (no clone/update).",
+	)
+	parser.add_argument(
+		"--known-apps",
+		action="store_true",
+		help="Skip GitHub org API; use the built-in ErpGenex app list (main branch).",
 	)
 	return parser.parse_args()
 
@@ -197,28 +329,38 @@ def get_repo_branch(repo: dict) -> str:
 	return branch.strip()
 
 
-def github_api_request(url: str, token: str) -> list[dict]:
-	request = urllib.request.Request(
-		url,
-		headers={
-			"Authorization": f"Bearer {token}",
-			"Accept": "application/vnd.github+json",
-			"X-GitHub-Api-Version": "2022-11-28",
-			"User-Agent": "ErpGenex-Clone-Script",
-		},
-	)
+def github_api_request(url: str, token: str | None = None) -> list[dict]:
+	headers = {
+		"Accept": "application/vnd.github+json",
+		"X-GitHub-Api-Version": "2022-11-28",
+		"User-Agent": "ErpGenex-Clone-Script",
+	}
+	if token:
+		headers["Authorization"] = f"Bearer {token}"
+	request = urllib.request.Request(url, headers=headers)
 	with urllib.request.urlopen(request, timeout=60) as response:
-		return json.loads(response.read().decode("utf-8"))
+		payload = json.loads(response.read().decode("utf-8"))
+	if isinstance(payload, list):
+		return payload
+	return [payload]
 
 
-def list_org_repos(org: str, token: str) -> list[dict]:
+def repo_stub(name: str, branch: str = DEFAULT_BRANCH) -> dict:
+	return {"name": name, "default_branch": branch}
+
+
+def known_apps_repo_map() -> dict[str, dict]:
+	return {name: repo_stub(name) for name in KNOWN_ERPGENEX_APPS}
+
+
+def list_org_repos(org: str, token: str | None) -> list[dict]:
 	repos: list[dict] = []
 	page = 1
 	while True:
 		query = urllib.parse.urlencode(
 			{
 				"per_page": 100,
-				"type": "all",
+				"type": "all" if token else "public",
 				"sort": "full_name",
 				"direction": "asc",
 				"page": page,
@@ -233,6 +375,46 @@ def list_org_repos(org: str, token: str) -> list[dict]:
 			break
 		page += 1
 	return repos
+
+
+def ensure_target_repositories(org: str, token: str, *, use_known_apps: bool = False) -> dict[str, dict]:
+	if use_known_apps:
+		repo_map = known_apps_repo_map()
+		log(f"Using built-in app list ({len(repo_map)} repositories).")
+		return repo_map
+
+	try:
+		repos = list_org_repos(org, token)
+	except urllib.error.HTTPError as exc:
+		if exc.code == 401:
+			gh_token = try_gh_auth_token()
+			if gh_token and gh_token != token and validate_github_token(gh_token):
+				log("Retrying GitHub API with gh auth token...")
+				repos = list_org_repos(org, gh_token)
+			else:
+				log("WARNING: GitHub org API returned 401 — falling back to built-in app list.")
+				log(TOKEN_HELP)
+				return known_apps_repo_map()
+		else:
+			raise SystemExit(f"GitHub API request failed for organization {org}: {exc.code} {exc.reason}") from exc
+	except urllib.error.URLError as exc:
+		raise SystemExit(f"GitHub API request failed for organization {org}: {exc.reason}") from exc
+
+	repo_map = {
+		repo.get("name"): repo
+		for repo in repos
+		if isinstance(repo.get("name"), str) and repo["name"].lower() not in EXCLUDED_REPOS
+	}
+
+	if not repo_map:
+		log("WARNING: GitHub API returned no repositories — using built-in app list.")
+		return known_apps_repo_map()
+
+	# Ensure all known apps are included even if API pagination missed any.
+	for name in KNOWN_ERPGENEX_APPS:
+		repo_map.setdefault(name, repo_stub(name))
+
+	return repo_map
 
 
 def sync_existing_repo(org: str, repo: dict, env: dict[str, str], apps_root: Path) -> tuple[bool, str]:
@@ -324,24 +506,6 @@ def clone_repo(org: str, repo: dict, env: dict[str, str], apps_root: Path) -> tu
 	return True, ""
 
 
-def ensure_target_repositories(org: str, token: str) -> dict[str, dict]:
-	try:
-		repos = list_org_repos(org, token)
-	except urllib.error.HTTPError as exc:
-		raise SystemExit(f"GitHub API request failed for organization {org}: {exc.code} {exc.reason}") from exc
-	except urllib.error.URLError as exc:
-		raise SystemExit(f"GitHub API request failed for organization {org}: {exc.reason}") from exc
-
-	repo_map = {
-		repo.get("name"): repo
-		for repo in repos
-		if isinstance(repo.get("name"), str) and repo["name"].lower() not in EXCLUDED_REPOS
-	}
-	if not repo_map:
-		raise SystemExit(f"No repositories were found in organization {org}. Check the organization name and token permissions.")
-	return repo_map
-
-
 def bench(cmd: list[str], *, cwd: Path = BENCH_DIR, env: dict[str, str] | None = None) -> None:
 	result = run(cmd, cwd=cwd, env=env)
 	if result.returncode != 0:
@@ -366,9 +530,9 @@ def main() -> int:
 		log("")
 
 	apps_root.mkdir(parents=True, exist_ok=True)
-	username, token = prompt_github_login()
+	username, token = prompt_github_login(require_api=not (args.known_apps or args.list_only))
 	env = setup_git_auth(username, token)
-	repo_map = ensure_target_repositories(org, token)
+	repo_map = ensure_target_repositories(org, token, use_known_apps=args.known_apps)
 	log(f"Found {len(repo_map)} repositories in organization {org}.")
 
 	if args.list_only:
