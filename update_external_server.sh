@@ -14,6 +14,12 @@ BENCH_DIR="${BENCH_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 export BENCH_DIR
 export BENCH_SITE="${BENCH_SITE:-erpgenex.local.site}"
 
+if [[ "$(id -un)" == "root" ]]; then
+  git config --global --add safe.directory '*' 2>/dev/null || true
+  git config --global --add safe.directory "${BENCH_DIR}/apps" 2>/dev/null || true
+  echo "NOTE: running as root — prefer: su - frappeuser"
+fi
+
 if [[ -z "${GITHUB_TOKEN:-}" ]] && command -v gh >/dev/null 2>&1; then
   GH_TOKEN="$(gh auth token 2>/dev/null || true)"
   if [[ -n "$GH_TOKEN" ]]; then

@@ -139,7 +139,7 @@ def short_error(result: subprocess.CompletedProcess[str]) -> str:
 
 
 def get_current_branch(repo_dir: Path, env: dict[str, str]) -> str:
-	result = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo_dir, env=env)
+	result = git_run(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo_dir, env=env)
 	if result.returncode != 0:
 		return "HEAD"
 	return (result.stdout or "").strip() or "HEAD"
@@ -318,6 +318,31 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
 	)
 
 
+def git_run(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+	"""Run git with safe.directory so root can update frappeuser-owned repos."""
+	if cwd is not None:
+		cmd = ["git", "-c", f"safe.directory={cwd.resolve()}", *args]
+	else:
+		cmd = ["git", "-c", "safe.directory=*", *args]
+	return run(cmd, cwd=cwd, env=env)
+
+
+def prepare_git_safe_directories(apps_root: Path, env: dict[str, str]) -> None:
+	"""Allow git when bench owner differs from the user running this script (e.g. root)."""
+	candidates = ("*", str(BENCH_DIR.resolve()), str(apps_root.resolve()))
+	existing = run(["git", "config", "--global", "--get-all", "safe.directory"], env=env)
+	known = {line.strip() for line in (existing.stdout or "").splitlines() if line.strip()}
+	added = False
+	for path in candidates:
+		if path in known:
+			continue
+		result = run(["git", "config", "--global", "--add", "safe.directory", path], env=env)
+		if result.returncode == 0:
+			added = True
+	if added and os.geteuid() == 0:
+		log("Configured git safe.directory for root → frappeuser bench updates.")
+
+
 def repo_url_for_app(org: str, repo: str) -> str:
 	return f"https://github.com/{org}/{repo}.git"
 
@@ -426,10 +451,10 @@ def sync_existing_repo(org: str, repo: dict, env: dict[str, str], apps_root: Pat
 		return False, "not a git repository"
 
 	repo_url = repo_url_for_app(org, app)
-	check_origin = run(["git", "remote", "get-url", "origin"], cwd=repo_dir, env=env)
+	check_origin = git_run(["remote", "get-url", "origin"], cwd=repo_dir, env=env)
 	if check_origin.returncode != 0:
 		log(f"Attaching origin remote to existing checkout for {app}...")
-		add_origin = run(["git", "remote", "add", "origin", repo_url], cwd=repo_dir, env=env)
+		add_origin = git_run(["remote", "add", "origin", repo_url], cwd=repo_dir, env=env)
 		if add_origin.returncode != 0:
 			err = short_error(add_origin)
 			log(f"✗ Failed to attach origin for {app}: {err}")
@@ -438,13 +463,13 @@ def sync_existing_repo(org: str, repo: dict, env: dict[str, str], apps_root: Pat
 		current_origin = (check_origin.stdout or "").strip()
 		if current_origin != repo_url:
 			log(f"Updating origin URL for {app}...")
-			set_origin = run(["git", "remote", "set-url", "origin", repo_url], cwd=repo_dir, env=env)
+			set_origin = git_run(["remote", "set-url", "origin", repo_url], cwd=repo_dir, env=env)
 			if set_origin.returncode != 0:
 				err = short_error(set_origin)
 				log(f"✗ Failed to update origin for {app}: {err}")
 				return False, f"remote set-url failed: {err}"
 
-	fetch = run(["git", "fetch", "--prune", "origin", default_branch], cwd=repo_dir, env=env)
+	fetch = git_run(["fetch", "--prune", "origin", default_branch], cwd=repo_dir, env=env)
 	if fetch.returncode != 0:
 		err = short_error(fetch)
 		log(f"✗ Failed to fetch {app}: {err}")
@@ -452,19 +477,19 @@ def sync_existing_repo(org: str, repo: dict, env: dict[str, str], apps_root: Pat
 
 	current_branch = get_current_branch(repo_dir, env)
 	if current_branch != default_branch:
-		checkout = run(["git", "checkout", "-f", "-B", default_branch, f"origin/{default_branch}"], cwd=repo_dir, env=env)
+		checkout = git_run(["checkout", "-f", "-B", default_branch, f"origin/{default_branch}"], cwd=repo_dir, env=env)
 		if checkout.returncode != 0:
 			err = short_error(checkout)
 			log(f"✗ Failed to switch {app} to {default_branch}: {err}")
 			return False, f"checkout failed: {err}"
 
-	reset = run(["git", "reset", "--hard", f"origin/{default_branch}"], cwd=repo_dir, env=env)
+	reset = git_run(["reset", "--hard", f"origin/{default_branch}"], cwd=repo_dir, env=env)
 	if reset.returncode != 0:
 		err = short_error(reset)
 		log(f"✗ Failed to reset {app}: {err}")
 		return False, f"reset failed: {err}"
 
-	clean = run(["git", "clean", "-fdx"], cwd=repo_dir, env=env)
+	clean = git_run(["clean", "-fdx"], cwd=repo_dir, env=env)
 	if clean.returncode != 0:
 		err = short_error(clean)
 		log(f"✗ Failed to clean {app}: {err}")
@@ -475,7 +500,7 @@ def sync_existing_repo(org: str, repo: dict, env: dict[str, str], apps_root: Pat
 
 
 def short_sha(repo_dir: Path, env: dict[str, str]) -> str:
-	result = run(["git", "rev-parse", "--short", "HEAD"], cwd=repo_dir, env=env)
+	result = git_run(["rev-parse", "--short", "HEAD"], cwd=repo_dir, env=env)
 	if result.returncode != 0:
 		return "?"
 	return (result.stdout or "").strip() or "?"
@@ -496,7 +521,11 @@ def clone_repo(org: str, repo: dict, env: dict[str, str], apps_root: Path) -> tu
 		shutil.rmtree(repo_dir)
 
 	log(f"Installing {app} using git clone...")
-	result = run(["git", "clone", "--branch", default_branch, "--single-branch", repo_url, str(repo_dir)], cwd=BENCH_DIR, env=env)
+	result = git_run(
+		["clone", "--branch", default_branch, "--single-branch", repo_url, str(repo_dir)],
+		cwd=BENCH_DIR,
+		env=env,
+	)
 	if result.returncode != 0:
 		err = short_error(result)
 		log(f"✗ Failed to install {app}: {err}")
@@ -532,6 +561,7 @@ def main() -> int:
 	apps_root.mkdir(parents=True, exist_ok=True)
 	username, token = prompt_github_login(require_api=not (args.known_apps or args.list_only))
 	env = setup_git_auth(username, token)
+	prepare_git_safe_directories(apps_root, env)
 	repo_map = ensure_target_repositories(org, token, use_known_apps=args.known_apps)
 	log(f"Found {len(repo_map)} repositories in organization {org}.")
 
