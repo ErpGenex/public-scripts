@@ -473,6 +473,9 @@ def sync_existing_repo(org: str, repo: dict, env: dict[str, str], apps_root: Pat
 	if fetch.returncode != 0:
 		err = short_error(fetch)
 		log(f"✗ Failed to fetch {app}: {err}")
+		if "permission denied" in err.lower():
+			log(f"  → Fix ownership (as root): sudo chown -R frappeuser:frappeuser {repo_dir}")
+			log("  → Or run: sudo bash public-scripts/fix_apps_ownership.sh")
 		return False, f"fetch failed: {err}"
 
 	current_branch = get_current_branch(repo_dir, env)
@@ -593,6 +596,10 @@ def main() -> int:
 
 	if failures:
 		log("One or more repositories failed to clone or update.")
+		if any("permission denied" in error.lower() for _, error in failures):
+			log("")
+			log("Permission fix (run as root once):")
+			log("  sudo bash public-scripts/fix_apps_ownership.sh")
 		log("Skipping bench build/migrate/restart to avoid a broken site state.")
 		log("Failed repositories:")
 		for name, error in failures:
