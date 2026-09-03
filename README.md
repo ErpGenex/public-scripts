@@ -35,7 +35,7 @@ git -C public-scripts pull origin main || git clone https://github.com/ErpGenex/
 
 # 2) Set your site + GitHub token (read access to org repos)
 export BENCH_DIR=/home/frappeuser/frappe-bench
-export BENCH_SITE=your.site.name
+export BENCH_SITE=erpgenex.local.site
 export GITHUB_ORG=ErpGenex
 export GITHUB_TOKEN=ghp_xxxx
 

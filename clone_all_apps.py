@@ -9,7 +9,7 @@ bench build / migrate / clear-cache / restart.
 External server (non-interactive):
 
   export BENCH_DIR=/home/frappeuser/frappe-bench
-  export BENCH_SITE=erp.example.com
+  export BENCH_SITE=erpgenex.local.site
   export GITHUB_ORG=ErpGenex
   export GITHUB_TOKEN=ghp_xxxx
   export GITHUB_USERNAME=your_github_user   # optional with fine-grained PAT
