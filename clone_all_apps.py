@@ -612,6 +612,17 @@ def main() -> int:
 
 	if not skip_build:
 		log("==========================================")
+		log("Installing Python dependencies for apps...")
+		log("==========================================")
+		try:
+			bench(["bench", "setup", "requirements", "--python"], env=env)
+		except subprocess.CalledProcessError as exc:
+			message = (exc.stderr or exc.stdout or "setup requirements failed").strip().splitlines()[-1]
+			log(f"✗ {message}")
+			return exc.returncode or 1
+
+		log("")
+		log("==========================================")
 		log("Building all apps...")
 		log("==========================================")
 		try:
