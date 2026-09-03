@@ -2,9 +2,22 @@
 """
 ERPGenex - Clone or replace all target apps from GitHub.
 
-The script prompts once for GitHub credentials, discovers the target
-repositories from the configured organization, and then force-refreshes the
-local checkouts so the server matches GitHub as closely as possible.
+The script discovers repositories from the configured GitHub organization,
+force-refreshes local checkouts to match GitHub, then optionally runs
+bench build / migrate / clear-cache / restart.
+
+External server (non-interactive):
+
+  export BENCH_DIR=/home/frappeuser/frappe-bench
+  export BENCH_SITE=erp.example.com
+  export GITHUB_ORG=ErpGenex
+  export GITHUB_TOKEN=ghp_xxxx
+  export GITHUB_USERNAME=your_github_user   # optional with fine-grained PAT
+  ./public-scripts/clone_all_apps.sh
+
+Apps only (no bench restart):
+
+  ./public-scripts/clone_all_apps.sh --apps-only
 """
 
 from __future__ import annotations
@@ -22,11 +35,16 @@ import urllib.request
 from pathlib import Path
 
 
-BENCH_DIR = Path("/home/frappeuser/frappe-bench")
-GITHUB_ORG = os.environ.get("GITHUB_ORG", "ErpGenEx")
-SITE_NAME = os.environ.get("BENCH_SITE", "erpgenex.local.site")
+BENCH_DIR = Path(os.environ.get("BENCH_DIR", "/home/frappeuser/frappe-bench")).expanduser().resolve()
+GITHUB_ORG = os.environ.get("GITHUB_ORG", "ErpGenex")
+SITE_NAME = os.environ.get("BENCH_SITE", os.environ.get("FRAPPE_SITE", "erpgenex.local.site"))
 DEFAULT_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
-EXCLUDED_REPOS = {"demo-repository", "documants", "public-scripts"}
+EXCLUDED_REPOS = {
+	"demo-repository",
+	"documants",
+	"public-scripts",
+	"documents",
+}
 
 ASKPASS_SCRIPT = None
 
@@ -43,19 +61,31 @@ def short_error(result: subprocess.CompletedProcess[str]) -> str:
 	return lines[-1] if lines else "unknown error"
 
 
+def get_current_branch(repo_dir: Path, env: dict[str, str]) -> str:
+	result = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo_dir, env=env)
+	if result.returncode != 0:
+		return "HEAD"
+	return (result.stdout or "").strip() or "HEAD"
+
+
 def prompt_github_login() -> tuple[str, str]:
 	username = os.environ.get("GITHUB_USERNAME", "").strip()
 	token = os.environ.get("GITHUB_TOKEN", "").strip()
 
-	if not username:
-		username = input("GitHub username: ").strip()
-	if not username:
-		raise SystemExit("GitHub username is required.")
+	if token and not username:
+		username = "x-access-token"
 
 	if not token:
 		import getpass
 
+		if not username:
+			username = input("GitHub username: ").strip()
+		if not username:
+			raise SystemExit("GitHub username is required.")
 		token = getpass.getpass("GitHub personal access token: ").strip()
+	elif not username:
+		username = input("GitHub username: ").strip() or "x-access-token"
+
 	if not token:
 		raise SystemExit("GitHub token is required.")
 
@@ -76,6 +106,26 @@ def parse_args() -> argparse.Namespace:
 		"--apps-only",
 		action="store_true",
 		help="Only clone/update apps and skip bench build/migrate/restart steps.",
+	)
+	parser.add_argument(
+		"--skip-build",
+		action="store_true",
+		help="Skip bench build after updating apps.",
+	)
+	parser.add_argument(
+		"--skip-migrate",
+		action="store_true",
+		help="Skip bench migrate after build.",
+	)
+	parser.add_argument(
+		"--skip-restart",
+		action="store_true",
+		help="Skip bench restart at the end.",
+	)
+	parser.add_argument(
+		"--list-only",
+		action="store_true",
+		help="List organization repositories and exit (no clone/update).",
 	)
 	return parser.parse_args()
 
@@ -218,11 +268,13 @@ def sync_existing_repo(org: str, repo: dict, env: dict[str, str], apps_root: Pat
 		log(f"✗ Failed to fetch {app}: {err}")
 		return False, f"fetch failed: {err}"
 
-	checkout = run(["git", "checkout", "-B", default_branch, f"origin/{default_branch}"], cwd=repo_dir, env=env)
-	if checkout.returncode != 0:
-		err = short_error(checkout)
-		log(f"✗ Failed to switch {app} to {default_branch}: {err}")
-		return False, f"checkout failed: {err}"
+	current_branch = get_current_branch(repo_dir, env)
+	if current_branch != default_branch:
+		checkout = run(["git", "checkout", "-f", "-B", default_branch, f"origin/{default_branch}"], cwd=repo_dir, env=env)
+		if checkout.returncode != 0:
+			err = short_error(checkout)
+			log(f"✗ Failed to switch {app} to {default_branch}: {err}")
+			return False, f"checkout failed: {err}"
 
 	reset = run(["git", "reset", "--hard", f"origin/{default_branch}"], cwd=repo_dir, env=env)
 	if reset.returncode != 0:
@@ -236,8 +288,15 @@ def sync_existing_repo(org: str, repo: dict, env: dict[str, str], apps_root: Pat
 		log(f"✗ Failed to clean {app}: {err}")
 		return False, f"clean failed: {err}"
 
-	log(f"✓ {app} updated successfully")
+	log(f"✓ {app} updated successfully ({short_sha(repo_dir, env)})")
 	return True, ""
+
+
+def short_sha(repo_dir: Path, env: dict[str, str]) -> str:
+	result = run(["git", "rev-parse", "--short", "HEAD"], cwd=repo_dir, env=env)
+	if result.returncode != 0:
+		return "?"
+	return (result.stdout or "").strip() or "?"
 
 
 def clone_repo(org: str, repo: dict, env: dict[str, str], apps_root: Path) -> tuple[bool, str]:
@@ -261,7 +320,7 @@ def clone_repo(org: str, repo: dict, env: dict[str, str], apps_root: Path) -> tu
 		log(f"✗ Failed to install {app}: {err}")
 		return False, err
 
-	log(f"✓ {app} installed successfully")
+	log(f"✓ {app} installed successfully ({short_sha(repo_dir, env)})")
 	return True, ""
 
 
@@ -312,6 +371,12 @@ def main() -> int:
 	repo_map = ensure_target_repositories(org, token)
 	log(f"Found {len(repo_map)} repositories in organization {org}.")
 
+	if args.list_only:
+		for app in sorted(repo_map):
+			branch = get_repo_branch(repo_map[app])
+			log(f"  - {app} ({branch})")
+		return 0
+
 	os.chdir(BENCH_DIR)
 	failures: list[tuple[str, str]] = []
 	for app in sorted(repo_map):
@@ -340,33 +405,64 @@ def main() -> int:
 			log(f"  - {name}: {error}")
 		return 1
 
-	log("==========================================")
-	log("Building all apps...")
-	log("==========================================")
-	try:
-		bench(["bench", "build"], env=env)
+	skip_build = args.skip_build
+	skip_migrate = args.skip_migrate
+	skip_restart = args.skip_restart
 
+	if not skip_build:
+		log("==========================================")
+		log("Building all apps...")
+		log("==========================================")
+		try:
+			bench(["bench", "build"], env=env)
+		except subprocess.CalledProcessError as exc:
+			message = (exc.stderr or exc.stdout or "bench build failed").strip().splitlines()[-1]
+			log(f"✗ {message}")
+			return exc.returncode or 1
+	else:
+		log("Skipping bench build (--skip-build).")
+
+	if not skip_migrate:
 		log("")
 		log("==========================================")
 		log(f"Running migrations for {site}...")
 		log("==========================================")
-		bench(["bench", "--site", site, "migrate"], env=env)
+		try:
+			bench(["bench", "--site", site, "migrate"], env=env)
+		except subprocess.CalledProcessError as exc:
+			message = (exc.stderr or exc.stdout or "bench migrate failed").strip().splitlines()[-1]
+			log(f"✗ {message}")
+			return exc.returncode or 1
+	else:
+		log(f"Skipping migrate for {site} (--skip-migrate).")
 
-		log("")
-		log("==========================================")
-		log(f"Clearing cache for {site}...")
-		log("==========================================")
+	log("")
+	log("==========================================")
+	log(f"Clearing cache for {site}...")
+	log("==========================================")
+	try:
 		bench(["bench", "--site", site, "clear-cache"], env=env)
+	except subprocess.CalledProcessError as exc:
+		message = (exc.stderr or exc.stdout or "clear-cache failed").strip().splitlines()[-1]
+		log(f"✗ {message}")
+		return exc.returncode or 1
 
+	if not skip_restart:
 		log("")
 		log("==========================================")
 		log("Restarting services...")
 		log("==========================================")
-		bench(["bench", "restart"], env=env)
-	except subprocess.CalledProcessError as exc:
-		message = (exc.stderr or exc.stdout or "bench command failed").strip().splitlines()[-1]
-		log(f"✗ {message}")
-		return exc.returncode or 1
+		try:
+			bench(["bench", "restart"], env=env)
+		except subprocess.CalledProcessError as exc:
+			message = (exc.stderr or exc.stdout or "bench restart failed").strip().splitlines()[-1]
+			log(f"✗ {message}")
+			return exc.returncode or 1
+		log("")
+		log("If nginx serves port 88 and is stopped, run on the server:")
+		log("  sudo systemctl start nginx")
+	else:
+		log("Skipping bench restart (--skip-restart).")
 
 	log("")
 	log("==========================================")
