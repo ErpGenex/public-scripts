@@ -10,7 +10,21 @@ handle_error() {
 trap 'handle_error $LINENO' ERR
 set -e
 
-server_ip=$(hostname -I | awk '{print $1}')
+server_host="${ERPGENEX_SERVER_HOST:-$(hostname -f 2>/dev/null || hostname -I | awk '{print $1}')}"
+
+normalize_site_name() {
+    local raw="$1"
+    raw=$(echo "$raw" | tr '[:upper:]' '[:lower:]')
+    raw=$(echo "$raw" | sed -E 's#^[a-z]+://##; s#/.*$##; s/:[0-9]+$//; s/[^a-z0-9.-]+/-/g; s/-+/-/g; s/^-//; s/-$//')
+    if [[ -z "$raw" ]]; then
+        raw="site-$(date +%s)"
+    fi
+    echo "$raw"
+}
+
+is_ip_address() {
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
 
 YELLOW='\033[1;33m'
 GREEN='\033[0;32m'
@@ -341,45 +355,49 @@ sleep 2
 # ─── STACK: ErpGenex product (ERPGENEX) vs Omnexa free apps only ──────────────────────
 #
 ERPGENEX_ORG="${ERPGENEX_ORG:-https://github.com/ErpGenex}"
-ERPGENEX_BRANCH="${ERPGENEX_BRANCH:-develop}"
+# Release branch for ErpGenex apps is `main` (all org repos publish there).
+# `develop` exists only on some repos and can lag behind — override with
+# ERPGENEX_BRANCH only if you intentionally want a different branch.
+ERPGENEX_BRANCH="${ERPGENEX_BRANCH:-main}"
 ERPGENEX_APP="${ERPGENEX_APP:-ERPGENEX}"
 ERPGENEX_PRODUCT_URL="${ERPGENEX_PRODUCT_URL:-${ERPGENEX_ORG}/${ERPGENEX_APP}.git}"
+ERPGENEX_ALLOW_PRODUCT_STACK="${ERPGENEX_ALLOW_PRODUCT_STACK:-0}"
 
 echo ""
 echo -e "${LIGHT_BLUE}────────────────────────────────────────────────────────────${NC}"
 echo -e "${YELLOW}Stack selection${NC}"
-echo -e "  ${GREEN}1${NC}) ErpGenex product — install ${ERPGENEX_APP} on the site (from ErpGenex GitHub)"
-echo -e "  ${GREEN}2${NC}) Omnexa free stack — no ERPGENEX product app; Frappe + free Omnexa apps from GitHub ErpGenex"
+echo -e "  ${GREEN}Free-only${NC}) Omnexa free stack — Frappe + free Omnexa apps from GitHub ErpGenex"
+echo -e "  ${GREEN}Optional${NC}) Set ERPGENEX_ALLOW_PRODUCT_STACK=1 only if you explicitly want the paid product app"
 echo -e "${LIGHT_BLUE}────────────────────────────────────────────────────────────${NC}"
-read -p "Choose 1 or 2 (default: 2): " deployment_choice
-deployment_choice=${deployment_choice:-2}
-case "${deployment_choice}" in
-    1) PRODUCT_STACK="with_erpgenex" ;;
-    *) PRODUCT_STACK="omnexa_free" ;;
-esac
-case "${PRODUCT_STACK}" in
-    with_erpgenex)
-        echo -e "${GREEN}Selected stack: ErpGenex product (optional install of ${ERPGENEX_APP} app below).${NC}"
-        ;;
-    *)
-        echo -e "${GREEN}Selected stack: Omnexa free apps (${ERPGENEX_APP} product app will not be installed).${NC}"
-        ;;
-esac
+PRODUCT_STACK="omnexa_free"
+if [[ "${ERPGENEX_ALLOW_PRODUCT_STACK}" == "1" ]]; then
+    PRODUCT_STACK="with_erpgenex"
+    echo -e "${YELLOW}Product stack requested explicitly via ERPGENEX_ALLOW_PRODUCT_STACK=1.${NC}"
+else
+    echo -e "${GREEN}Selected stack: Omnexa free apps only. ${ERPGENEX_APP} will not be installed.${NC}"
+fi
 
 bench_name="${bench_name:-frappe-bench}"
 
-# Order matches omnexa_core docs: NEW_SITE_AND_FREE_APPS_INSTALL.md (required_apps)
+# Order matches omnexa_core REQUIRED_SITE_APPS (install_pkg/constants.py) —
+# omnexa_core also auto-installs anything missing, this list just makes it explicit.
 ERPGENEX_FREE_APPS=(
     omnexa_core
     omnexa_accounting
-    omnexa_hr
-    omnexa_projects_pm
-    omnexa_einvoice
+    omnexa_backup
     omnexa_customer_core
-    omnexa_fixed_assets
+    omnexa_einvoice
     omnexa_experience
-    omnexa_setup_intelligence
+    omnexa_fixed_assets
+    omnexa_hr
     omnexa_intelligence_core
+    omnexa_projects_pm
+    omnexa_ai_employee
+    omnexa_statutory_audit
+    omnexa_theme_manager
+    omnexa_user_academy
+    omnexa_n8n_bridge
+    omnexa_setup_intelligence
     erpgenex_theme_0426
 )
 sleep 1
@@ -680,6 +698,23 @@ echo -e "${LIGHT_BLUE}If you get a restart failed, don't worry, we will resolve 
 read -p "Enter a name for your bench folder (default: frappe-bench): " bench_name
 bench_name=${bench_name:-frappe-bench}
 bench init "$bench_name" --version "$bench_version" --verbose
+
+# bench init clones upstream frappe/frappe. ERPGenex ships a fork
+# (ErpGenex/frappe@version-15) carrying ERPGenex-specific patches
+# (business-code link search, DocType JSON consolidation, onboarding
+# artifacts). Point apps/frappe at the fork so new servers match
+# production exactly. Other versions keep upstream — no fork branch exists.
+if [[ "$bench_version" == "version-15" ]]; then
+    if (cd "$bench_name/apps/frappe" && \
+        git remote set-url origin "https://github.com/ErpGenex/frappe.git" && \
+        git fetch origin version-15 --quiet && \
+        git reset --hard origin/version-15 --quiet); then
+        echo -e "${GREEN}apps/frappe pointed at ErpGenex/frappe@version-15 fork.${NC}"
+    else
+        echo -e "${YELLOW}⚠ Could not switch apps/frappe to ErpGenex fork — keeping upstream frappe.${NC}"
+    fi
+fi
+
 echo -e "${GREEN}Bench installation complete!${NC}"
 sleep 1
 
@@ -712,7 +747,12 @@ fi
 # ─── NEW SITE CREATION ─────────────────────────────────────────────────────────────────
 #
 echo -e "${YELLOW}Preparing for Production installation. This could take a minute... or two so please be patient.${NC}"
-read -p "Enter the site name (If you wish to install SSL later, please enter a FQDN): " site_name
+read -p "Enter the site name (FQDN for SSL, or any safe label for port-based use): " site_name_input
+site_name=$(normalize_site_name "$site_name_input")
+echo -e "${GREEN}Using site name: ${site_name}${NC}"
+if is_ip_address "$site_name"; then
+    echo -e "${YELLOW}IP-based site name detected. SSL via certbot will be skipped unless you provide a domain name.${NC}"
+fi
 sleep 1
 adminpasswrd=$(ask_twice "Enter the Administrator password" "true")
 echo -e "\n"
@@ -1501,41 +1541,46 @@ case "$continue_prod" in
 
         case "$continue_ssl" in
             "yes"|"y")
-                echo -e "${YELLOW}Make sure your domain name is pointed to the IP of this instance and is reachable before you proceed.${NC}"
-                sleep 3
+                if is_ip_address "$site_name"; then
+                    echo -e "${YELLOW}SSL is skipped for IP-based site names. Use a real domain if you want certbot to run.${NC}"
+                    sleep 2
+                else
+                    echo -e "${YELLOW}Make sure your domain name points to this instance and is reachable before you proceed.${NC}"
+                    sleep 3
 
-                if ! command -v certbot >/dev/null 2>&1; then
-                    read -p "Enter your email address: " email_address
+                    if ! command -v certbot >/dev/null 2>&1; then
+                        read -p "Enter your email address: " email_address
 
-                    echo -e "${YELLOW}Installing Certbot...${NC}"
-                    sleep 1
-                    if [ "$DISTRO" == "Debian" ]; then
-                        echo -e "${YELLOW}Fixing openssl package on Debian...${NC}"
-                        sleep 4
-                        sudo pip3 uninstall cryptography -y
-                        yes | sudo pip3 install pyopenssl==22.0.0 cryptography==36.0.0
-                        echo -e "${GREEN}Package fixed${NC}"
-                        sleep 2
+                        echo -e "${YELLOW}Installing Certbot...${NC}"
+                        sleep 1
+                        if [ "$DISTRO" == "Debian" ]; then
+                            echo -e "${YELLOW}Fixing openssl package on Debian...${NC}"
+                            sleep 4
+                            sudo pip3 uninstall cryptography -y
+                            yes | sudo pip3 install pyopenssl==22.0.0 cryptography==36.0.0
+                            echo -e "${GREEN}Package fixed${NC}"
+                            sleep 2
+                        fi
+
+                        sudo apt install snapd -y && \
+                        sudo snap install core && \
+                        sudo snap refresh core && \
+                        sudo snap install --classic certbot && \
+                        sudo ln -s /snap/bin/certbot /usr/bin/certbot
+
+                        echo -e "${GREEN}Certbot installed successfully.${NC}"
+                    else
+                        echo -e "${GREEN}Certbot is already installed. Skipping installation.${NC}"
+                        sleep 1
+                        read -p "Enter your email address: " email_address
                     fi
 
-                    sudo apt install snapd -y && \
-                    sudo snap install core && \
-                    sudo snap refresh core && \
-                    sudo snap install --classic certbot && \
-                    sudo ln -s /snap/bin/certbot /usr/bin/certbot
-
-                    echo -e "${GREEN}Certbot installed successfully.${NC}"
-                else
-                    echo -e "${GREEN}Certbot is already installed. Skipping installation.${NC}"
-                    sleep 1
-                    read -p "Enter your email address: " email_address
+                    echo -e "${YELLOW}Obtaining and installing SSL certificate...${NC}"
+                    sleep 2
+                    sudo certbot --nginx --non-interactive --agree-tos --email "$email_address" -d "$site_name"
+                    echo -e "${GREEN}SSL certificate installed successfully.${NC}"
+                    sleep 2
                 fi
-
-                echo -e "${YELLOW}Obtaining and installing SSL certificate...${NC}"
-                sleep 2
-                sudo certbot --nginx --non-interactive --agree-tos --email "$email_address" -d "$site_name"
-                echo -e "${GREEN}SSL certificate installed successfully.${NC}"
-                sleep 2
                 ;;
             *)
                 echo -e "${RED}Skipping SSL installation...${NC}"
@@ -1549,11 +1594,19 @@ case "$continue_prod" in
         echo -e "${GREEN}--------------------------------------------------------------------------------"
         if [[ "${PRODUCT_STACK}" == "omnexa_free" ]]; then
             echo -e "Congratulations! You have successfully installed ErpGenex (Frappe + free Omnexa apps) on $version_choice."
-            echo -e "Open https://$site_name (with SSL + FQDN) or http://$server_ip to begin."
+            if is_ip_address "$site_name"; then
+                echo -e "Open http://$server_host:8000 or the configured port-based URL to begin."
+            else
+                echo -e "Open https://$site_name (with SSL + FQDN) or http://$server_host to begin."
+            fi
             echo -e "Product stack: Omnexa free — ${ERPGENEX_APP} product app was not installed on this site."
         else
             echo -e "Congratulations! You have successfully installed the ErpGenex stack ($version_choice)."
-            echo -e "Open https://$site_name (with SSL + FQDN) or http://$server_ip to begin."
+            if is_ip_address "$site_name"; then
+                echo -e "Open http://$server_host:8000 or the configured port-based URL to begin."
+            else
+                echo -e "Open https://$site_name (with SSL + FQDN) or http://$server_host to begin."
+            fi
             echo -e "If you installed ${ERPGENEX_APP}, it is on this site; add other apps as needed."
             echo -e "Frappe docs: https://frappeframework.com"
         fi
@@ -1579,10 +1632,10 @@ case "$continue_prod" in
         echo -e "${GREEN}-----------------------------------------------------------------------------------------------"
         if [[ "${PRODUCT_STACK}" == "omnexa_free" ]]; then
             echo -e "Congratulations! Frappe + Omnexa free apps — $version_choice development environment."
-            echo -e "Run bench start, then open http://$server_ip:8000 (no ${ERPGENEX_APP} product app on site)."
+            echo -e "Run bench start, then open http://$server_host:8000 (no ${ERPGENEX_APP} product app on site)."
         else
             echo -e "Congratulations! Frappe bench ($version_choice) — ErpGenex product stack."
-            echo -e "Run bench start and open http://$server_ip:8000 — see https://frappeframework.com for developer docs."
+            echo -e "Run bench start and open http://$server_host:8000 — see https://frappeframework.com for developer docs."
         fi
         echo -e "-----------------------------------------------------------------------------------------------${NC}"
         ;;
