@@ -264,12 +264,19 @@ def mysql_exec(sql):
         run(f"mysql -e {shlex.quote(sql)}")
         return
 
+    # 2) debian-sys-maint — credentials may be STALE on re-imaged servers,
+    #    so verify with SELECT 1 first and fall through on failure
     if os.path.exists("/etc/mysql/debian.cnf"):
-        log("root socket auth unavailable — using debian-sys-maint credentials", "y")
-        run(f"mysql --defaults-file=/etc/mysql/debian.cnf -e {shlex.quote(sql)}")
-        return
+        log("root socket auth unavailable — trying debian-sys-maint credentials", "y")
+        rc, _ = run("mysql --defaults-file=/etc/mysql/debian.cnf -e 'SELECT 1'",
+                    capture=True, check=False)
+        if rc == 0:
+            run(f"mysql --defaults-file=/etc/mysql/debian.cnf -e {shlex.quote(sql)}")
+            return
+        log("debian-sys-maint credentials rejected — falling back to recovery", "y")
 
-    log("MySQL root access unknown — resetting root auth via skip-grant-tables", "y")
+    # 3) unknown/stale root password → reset root to unix_socket
+    log("Resetting MariaDB root auth via skip-grant-tables (data untouched)", "y")
     run("systemctl stop mariadb.socket mariadb 2>/dev/null || "
         "systemctl stop mysql mysql.socket 2>/dev/null || "
         "service mariadb stop 2>/dev/null || service mysql stop 2>/dev/null || true")
@@ -287,7 +294,9 @@ def mysql_exec(sql):
 
     recovery = (
         "FLUSH PRIVILEGES;"
+        "CREATE USER IF NOT EXISTS 'root'@'localhost' IDENTIFIED VIA unix_socket;"
         "ALTER USER 'root'@'localhost' IDENTIFIED VIA unix_socket;"
+        "GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION;"
         "FLUSH PRIVILEGES;"
     )
     run(f"mysql -e {shlex.quote(recovery)}")
