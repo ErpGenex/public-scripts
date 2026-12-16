@@ -705,8 +705,12 @@ bench init "$bench_name" --version "$bench_version" --verbose
 # artifacts). Point apps/frappe at the fork so new servers match
 # production exactly. Other versions keep upstream — no fork branch exists.
 if [[ "$bench_version" == "version-15" ]]; then
+    # bench init clones frappe with remote name `upstream` (no `origin`),
+    # so `git remote set-url origin` fails on a fresh bench. Add-or-set.
     if (cd "$bench_name/apps/frappe" && \
-        git remote set-url origin "https://github.com/ErpGenex/frappe.git" && \
+        { git remote get-url origin >/dev/null 2>&1 \
+            && git remote set-url origin "https://github.com/ErpGenex/frappe.git" \
+            || git remote add origin "https://github.com/ErpGenex/frappe.git"; } && \
         git fetch origin version-15 --quiet && \
         git reset --hard origin/version-15 --quiet); then
         echo -e "${GREEN}apps/frappe pointed at ErpGenex/frappe@version-15 fork.${NC}"
@@ -754,6 +758,25 @@ if is_ip_address "$site_name"; then
     echo -e "${YELLOW}IP-based site name detected. SSL via certbot will be skipped unless you provide a domain name.${NC}"
 fi
 sleep 1
+
+# Resume guard: `bench new-site` fails hard if the site DB already exists.
+# If the site directory is already present, offer to reuse it and continue
+# with app installation instead of aborting (or forcing a destructive drop).
+SITE_EXISTS=false
+if [[ -d "$HOME/$bench_name/sites/$site_name" ]]; then
+    echo -e "${YELLOW}⚠ Site '$site_name' already exists under $bench_name/sites/.${NC}"
+    read -p "Reuse the existing site and continue with app installation? (yes/no): " reuse_site
+    reuse_site=$(echo "$reuse_site" | tr '[:upper:]' '[:lower:]')
+    if [[ "$reuse_site" == "yes" || "$reuse_site" == "y" ]]; then
+        SITE_EXISTS=true
+        echo -e "${GREEN}Reusing existing site '$site_name' — skipping new-site.${NC}"
+    else
+        echo -e "${RED}Aborting. Remove the existing site manually (bench drop-site) if you want a fresh install.${NC}"
+        exit 1
+    fi
+fi
+
+if [[ "$SITE_EXISTS" == "false" ]]; then
 adminpasswrd=$(ask_twice "Enter the Administrator password" "true")
 echo -e "\n"
 sleep 2
@@ -776,6 +799,7 @@ if [[ "$bench_version" == "version-15" || "$bench_version" == "version-16" || "$
     redis-server --port 13000 --daemonize yes --bind 127.0.0.1
     echo -e "${GREEN}Redis instances started for $bench_version.${NC}"
     sleep 1
+fi
 fi
 
 #
@@ -812,9 +836,15 @@ if [[ "${PRODUCT_STACK}" == "omnexa_free" ]]; then
     done
 
     echo -e "${YELLOW}Running migrate, build, clear-cache...${NC}"
-    bench --site "$site_name" migrate
-    bench build
-    bench --site "$site_name" clear-cache
+    # Non-fatal: a failed migrate must not abort before production setup
+    # (supervisor/nginx/socketio/scheduler) runs — services being down is a
+    # common cause and they are only configured later in this script.
+    if ! bench --site "$site_name" migrate; then
+        echo -e "${RED}⚠ migrate failed — continuing to production setup so services can be configured.${NC}"
+        echo -e "${YELLOW}  After services are up, re-run: bench --site ${site_name} migrate${NC}"
+    fi
+    bench build || true
+    bench --site "$site_name" clear-cache || true
     echo -e "${GREEN}ErpGenex free stack installed on ${site_name}.${NC}"
     cd "$HOME" || true
     sleep 1

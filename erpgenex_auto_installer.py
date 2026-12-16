@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ERPGenex Auto Installer — bare-metal Ubuntu server → running ERPGenex site.
+
+Runs ON the target server as root. Fully unattended.
+
+Usage:
+    python3 erpgenex_auto_installer.py --github-token <TOKEN>
+
+Only the GitHub token is required. Everything else is auto-generated
+(passwords, site name defaults) and printed at the end.
+
+Requirements: Ubuntu 22.04/24.04 (or Debian 12+), Python 3.8+, internet access.
+"""
+
+import argparse
+import json
+import os
+import secrets
+import shlex
+import shutil
+import string
+import subprocess
+import sys
+import time
+import urllib.request
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONFIG
+# ─────────────────────────────────────────────────────────────────────────────
+
+ORG = "https://github.com/ErpGenex"
+BRANCH = "main"
+FRAPPE_BRANCH = "version-15"
+FRAPPE_FORK = "https://github.com/ErpGenex/frappe.git"
+
+# Core stack — same order as omnexa_core REQUIRED_SITE_APPS / installer script
+CORE_APPS = [
+    "omnexa_core",
+    "omnexa_accounting",
+    "omnexa_backup",
+    "omnexa_customer_core",
+    "omnexa_einvoice",
+    "omnexa_experience",
+    "erpgenex_maintenance_core",  # private repo — required by omnexa_fixed_assets
+    "omnexa_fixed_assets",
+    "omnexa_hr",
+    "omnexa_intelligence_core",
+    "omnexa_projects_pm",
+    "omnexa_ai_employee",
+    "omnexa_statutory_audit",
+    "omnexa_theme_manager",
+    "omnexa_user_academy",
+    "omnexa_n8n_bridge",
+    "omnexa_setup_intelligence",
+    "erpgenex_theme_0426",
+]
+
+BENCH_USER = "frappeuser"
+BENCH_DIRNAME = "frappe-bench"
+MYSQL_ADMIN_USER = "erpgenex"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LOGGING / SHELL HELPERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+C = {"g": "\033[32m", "y": "\033[33m", "r": "\033[31m", "b": "\033[34m", "n": "\033[0m"}
+_step = 0
+
+
+def log(msg, color="n"):
+    print(f"{C.get(color,'')}{msg}{C['n']}", flush=True)
+
+
+def step(title):
+    global _step
+    _step += 1
+    log(f"\n{'='*70}\n  STEP {_step}: {title}\n{'='*70}", "b")
+
+
+def run(cmd, user=None, check=True, capture=False, cwd=None):
+    """Run shell command. If user given, run as that user via runuser."""
+    if user and user != "root":
+        inner = f"cd {shlex.quote(cwd)} && {cmd}" if cwd else cmd
+        cmd = f"runuser -u {user} -- bash -lc {shlex.quote(inner)}"
+    log(f"  $ {cmd if len(cmd) < 160 else cmd[:160]+'...'}", "n")
+    kw = dict(shell=True, executable="/bin/bash")
+    if capture:
+        kw.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        p = subprocess.run(cmd, **kw)
+        out = p.stdout or ""
+        if check and p.returncode != 0:
+            log(out[-3000:], "r")
+            raise SystemExit(f"Command failed (rc={p.returncode}): {cmd[:120]}")
+        return p.returncode, out
+    p = subprocess.run(cmd, shell=True, executable="/bin/bash")
+    if check and p.returncode != 0:
+        raise SystemExit(f"Command failed (rc={p.returncode}): {cmd[:120]}")
+    return p.returncode
+
+
+def run_soft(cmd, user=None, cwd=None):
+    """Run command, never abort on failure."""
+    try:
+        run(cmd, user=user, check=False, cwd=cwd)
+        return True
+    except SystemExit:
+        return False
+
+
+def gen_password(n=20):
+    """Frappe-friendly password: letters+digits, no ambiguous chars."""
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(n))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PRE-FLIGHT
+# ─────────────────────────────────────────────────────────────────────────────
+
+def preflight():
+    step("Pre-flight checks")
+    if os.geteuid() != 0:
+        sys.exit("ERROR: must run as root (sudo python3 ...)")
+    if not sys.platform.startswith("linux"):
+        sys.exit("ERROR: Linux only")
+    try:
+        out = subprocess.run(["lsb_release", "-is"], capture_output=True, text=True).stdout.strip()
+        ver = subprocess.run(["lsb_release", "-rs"], capture_output=True, text=True).stdout.strip()
+    except FileNotFoundError:
+        out = ver = ""
+    if out not in ("Ubuntu", "Debian"):
+        log(f"WARNING: OS '{out}' not officially supported (Ubuntu/Debian expected)", "y")
+    log(f"OS: {out} {ver} | arch: {os.uname().machine}", "g")
+
+
+def ensure_user():
+    step(f"Ensure bench user '{BENCH_USER}'")
+    if shutil.which("id") and subprocess.run(
+        ["id", "-u", BENCH_USER], capture_output=True
+    ).returncode != 0:
+        run(f"useradd -m -s /bin/bash {BENCH_USER}")
+    run(f"mkdir -p /home/{BENCH_USER} && chown {BENCH_USER}:{BENCH_USER} /home/{BENCH_USER}")
+    # NOPASSWD sudo so `bench setup production` (which calls sudo internally) works
+    run(f"echo '{BENCH_USER} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/{BENCH_USER}")
+    run("chmod 440 /etc/sudoers.d/" + BENCH_USER)
+    log(f"User {BENCH_USER} ready (passwordless sudo enabled)", "g")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SYSTEM PACKAGES
+# ─────────────────────────────────────────────────────────────────────────────
+
+def install_base_packages():
+    step("System packages (apt)")
+    run("apt-get update -y")
+    run("DEBIAN_FRONTEND=noninteractive apt-get install -y software-properties-common "
+        "git curl wget ca-certificates build-essential pkg-config "
+        "python3 python3-dev python3-venv python3-pip python3-setuptools "
+        "redis-server supervisor nginx mariadb-server mariadb-client "
+        "default-libmysqlclient-dev libffi-dev libssl-dev "
+        "fontconfig libxrender1 xfonts-75dpi xfonts-base xvfb")
+    run("systemctl enable --now mariadb redis-server supervisor nginx 2>/dev/null || true")
+    log("Base packages installed", "g")
+
+
+def install_node():
+    step("Node.js 20 + Yarn")
+    if shutil.which("node"):
+        v = subprocess.run(["node", "-v"], capture_output=True, text=True).stdout.strip()
+        log(f"node already installed: {v}", "g")
+    else:
+        run("curl -fsSL https://deb.nodesource.com/setup_20.x | bash -")
+        run("DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs")
+    if not shutil.which("yarn"):
+        run("npm install -g yarn@1.22.19")
+    log(f"node: $(node -v), yarn: $(yarn -v)", "g")
+
+
+def install_wkhtmltopdf():
+    step("wkhtmltopdf (PDF printing)")
+    arch = "amd64" if os.uname().machine == "x86_64" else "arm64"
+    deb = f"/tmp/wkhtmltox_0.12.6.1-2.jammy_{arch}.deb"
+    url = f"https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-2/wkhtmltox_0.12.6.1-2.jammy_{arch}.deb"
+    try:
+        urllib.request.urlretrieve(url, deb)
+        run(f"dpkg -i {deb} || true")
+        run("cp /usr/local/bin/wkhtmlto* /usr/bin/ 2>/dev/null || true")
+        run("chmod a+x /usr/bin/wk* 2>/dev/null || true")
+        run("DEBIAN_FRONTEND=noninteractive apt-get install -f -y")
+        log("wkhtmltopdf installed", "g")
+    except Exception as e:
+        log(f"wkhtmltopdf skipped (non-fatal): {e}", "y")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MARIADB
+# ─────────────────────────────────────────────────────────────────────────────
+
+def mysql_root_sql(sql, dbpass):
+    run(f"mysql -u {MYSQL_ADMIN_USER} -p{dbpass} -e {shlex.quote(sql)}")
+
+
+def setup_mariadb(dbpass):
+    step("MariaDB admin user")
+    # Wait for socket
+    for _ in range(30):
+        if run_soft("mysqladmin ping", check=False) or subprocess.run(
+            ["mysqladmin", "ping"], capture_output=True
+        ).returncode == 0:
+            break
+        time.sleep(2)
+    sql = (
+        f"CREATE USER IF NOT EXISTS '{MYSQL_ADMIN_USER}'@'localhost' IDENTIFIED BY '{dbpass}';"
+        f"CREATE USER IF NOT EXISTS '{MYSQL_ADMIN_USER}'@'127.0.0.1' IDENTIFIED BY '{dbpass}';"
+        f"CREATE USER IF NOT EXISTS '{MYSQL_ADMIN_USER}'@'%' IDENTIFIED BY '{dbpass}';"
+        f"GRANT ALL PRIVILEGES ON *.* TO '{MYSQL_ADMIN_USER}'@'localhost' WITH GRANT OPTION;"
+        f"GRANT ALL PRIVILEGES ON *.* TO '{MYSQL_ADMIN_USER}'@'127.0.0.1' WITH GRANT OPTION;"
+        f"GRANT ALL PRIVILEGES ON *.* TO '{MYSQL_ADMIN_USER}'@'%' WITH GRANT OPTION;"
+        "FLUSH PRIVILEGES;"
+    )
+    # root via unix_socket works on fresh Ubuntu/Debian
+    run(f"mysql -e {shlex.quote(sql)}")
+    # utf8mb4 defaults
+    run("bash -c \"grep -q character-set-server /etc/mysql/my.cnf || cat >> /etc/mysql/my.cnf <<'EOF'\n"
+        "[mysqld]\ncharacter-set-server = utf8mb4\ncollation-server = utf8mb4_unicode_ci\n"
+        "[mysql]\ndefault-character-set = utf8mb4\nEOF\"")
+    run("systemctl restart mariadb")
+    run(f"mysql -u {MYSQL_ADMIN_USER} -p{dbpass} -e 'SELECT 1'", check=True)
+    log(f"MariaDB admin user '{MYSQL_ADMIN_USER}' ready", "g")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BENCH + FRAPPE FORK
+# ─────────────────────────────────────────────────────────────────────────────
+
+def setup_git_token(token):
+    step("GitHub token → git credentials (frappeuser)")
+    if not token:
+        log("No token provided — public repos only. Private apps will be skipped.", "y")
+        return
+    home = f"/home/{BENCH_USER}"
+    run(f"mkdir -p {home}/.config", user=BENCH_USER)
+    cred = f"https://x-access-token:{token}@github.com"
+    run(f"git config --global credential.helper store", user=BENCH_USER)
+    run(f"printf '%s\\n' {shlex.quote(cred)} > {home}/.git-credentials && "
+        f"chmod 600 {home}/.git-credentials && chown {BENCH_USER}:{BENCH_USER} {home}/.git-credentials",
+        user=BENCH_USER)
+    log("Git credentials configured", "g")
+
+
+def install_bench():
+    step("Install bench CLI")
+    # pipx preferred (PEP-668 safe on Ubuntu 24.04); fallback pip
+    if not run_soft("runuser -u frappeuser -- bash -lc 'command -v bench'", check=False):
+        if not shutil.which("pipx"):
+            run("apt-get install -y pipx")
+        run("runuser -u frappeuser -- bash -lc 'pipx install frappe-bench && pipx ensurepath'", user=None)
+        # ensure bench on PATH for login shells
+        run(f"ln -sf /home/{BENCH_USER}/.local/bin/bench /usr/local/bin/bench")
+    rc, out = run("runuser -u frappeuser -- bash -lc 'bench --version'", capture=True, check=False)
+    if rc != 0:
+        # last resort: system pip
+        run("pip3 install --break-system-packages frappe-bench 2>/dev/null || pip3 install frappe-bench")
+    log("bench installed", "g")
+
+
+def bench_init():
+    step(f"bench init ({BENCH_DIRNAME}, frappe {FRAPPE_BRANCH}, skip-assets)")
+    bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    if os.path.isdir(bdir):
+        log(f"{bdir} already exists — skipping bench init", "y")
+        return
+    # --skip-assets speeds init; assets are built later by `bench build`.
+    # Fall back to a plain init if this bench version lacks the flag.
+    if not run_soft(f"bench init {BENCH_DIRNAME} --version {FRAPPE_BRANCH} --skip-assets",
+                    user=BENCH_USER):
+        run(f"bench init {BENCH_DIRNAME} --version {FRAPPE_BRANCH}", user=BENCH_USER)
+    # Point apps/frappe at the ErpGenex fork (origin may not exist on fresh clone)
+    frappe_dir = f"{bdir}/apps/frappe"
+    cmd = (
+        f"cd {frappe_dir} && "
+        f"{{ git remote get-url origin >/dev/null 2>&1 && "
+        f"git remote set-url origin {FRAPPE_FORK} || "
+        f"git remote add origin {FRAPPE_FORK}; }} && "
+        f"git fetch origin {FRAPPE_BRANCH} --quiet && "
+        f"git reset --hard origin/{FRAPPE_BRANCH} --quiet"
+    )
+    if run_soft(cmd, user=BENCH_USER):
+        log("apps/frappe → ErpGenex fork", "g")
+    else:
+        log("WARNING: could not switch frappe to ErpGenex fork — keeping upstream", "y")
+
+
+def get_apps():
+    step("bench get-app — core apps from GitHub")
+    bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    for app in CORE_APPS:
+        app_path = f"{bdir}/apps/{app}"
+        if os.path.isdir(app_path):
+            log(f"  ✓ {app} already present", "g")
+            continue
+        url = f"{ORG}/{app}.git"
+        ok = run_soft(f"bench get-app {url} --branch {BRANCH}", user=BENCH_USER, cwd=bdir)
+        if not ok:
+            log(f"  ✗ get-app failed: {app} (continuing)", "r")
+    log("App fetch done", "g")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# KNOWN REPO FIX (pipeline_lead.py truncated upstream — remove when fixed)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def fix_known_repo_bugs():
+    step("Scan apps for Python syntax errors + apply known fixes")
+    apps_dir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}/apps"
+    bad = []
+    for root, _, files in os.walk(apps_dir):
+        if "node_modules" in root:
+            continue
+        for fn in files:
+            if fn.endswith(".py"):
+                p = os.path.join(root, fn)
+                try:
+                    compile(open(p, encoding="utf-8").read(), p, "exec")
+                except SyntaxError as e:
+                    bad.append((p, str(e)))
+    for p, e in bad:
+        log(f"  syntax error: {p} — {e}", "r")
+        # Known upstream bug: pipeline_lead.py validate() truncated, needs `pass`
+        if p.endswith("doctype/pipeline_lead/pipeline_lead.py"):
+            src = open(p, encoding="utf-8").read()
+            if "no company-equality check" in src and "\t\tpass" not in src:
+                if not src.endswith("\n"):
+                    src += "\n"
+                src += "\t\tpass\n"
+                open(p, "w", encoding="utf-8").write(src)
+                log("  → patched: appended 'pass' to validate()", "g")
+    if not bad:
+        log("  no syntax errors found", "g")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SITE + APPS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def create_site(site, admin_pass, dbpass):
+    step(f"Create site '{site}'")
+    bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    site_dir = f"{bdir}/sites/{site}"
+    if os.path.isdir(site_dir):
+        log(f"Site {site} already exists — skipping new-site", "y")
+        return
+    run(
+        f"bench new-site {site} "
+        f"--db-root-username {MYSQL_ADMIN_USER} --db-root-password {dbpass} "
+        f"--admin-password {admin_pass}",
+        user=BENCH_USER, cwd=bdir,
+    )
+    run(f"bench --site {site} set-config omnexa_platform erpgenex", user=BENCH_USER, cwd=bdir)
+    log("Site created", "g")
+
+
+def install_site_apps(site):
+    step("Install core apps on site (dependency order)")
+    bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    for app in CORE_APPS:
+        if not os.path.isdir(f"{bdir}/apps/{app}"):
+            log(f"  skip {app} — not in apps/", "y")
+            continue
+        ok = run_soft(f"bench --site {site} install-app {app}", user=BENCH_USER, cwd=bdir)
+        log(f"  {'✓' if ok else '✗'} {app}", "g" if ok else "r")
+    log("App installation pass complete", "g")
+
+
+def finalize_site(site):
+    step("migrate + build + cache")
+    bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    run_soft(f"bench --site {site} migrate", user=BENCH_USER, cwd=bdir)
+    # node is system-wide; bench build needs it on PATH (login shell has it)
+    run_soft(f"bench build", user=BENCH_USER, cwd=bdir)
+    run_soft(f"bench --site {site} clear-cache", user=BENCH_USER, cwd=bdir)
+    run_soft(f"bench --site {site} scheduler enable", user=BENCH_USER, cwd=bdir)
+    run_soft(f"bench --site {site} scheduler resume", user=BENCH_USER, cwd=bdir)
+    run_soft(f"bench --site {site} set-config enable_scheduler 1", user=BENCH_USER, cwd=bdir)
+    log("migrate/build/cache done", "g")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PRODUCTION (nginx + supervisor)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def setup_production(site, http_port):
+    step("Production setup (nginx + supervisor)")
+    bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    run_soft(f"bench setup redis", user=BENCH_USER, cwd=bdir)
+    # bench setup production must run with sudo; passwordless sudo is configured
+    run(f"yes | sudo bench setup production {BENCH_USER}", user=BENCH_USER, cwd=bdir)
+    # set-nginx-port prompts y/N when nginx conf already exists — feed yes
+    run_soft(f"yes | bench set-nginx-port {site} {http_port}", user=BENCH_USER, cwd=bdir)
+    run("nginx -t && systemctl reload nginx && systemctl enable nginx")
+    run("supervisorctl reread; supervisorctl update; sleep 3; supervisorctl restart all || supervisorctl start all")
+    time.sleep(5)
+    log("Production services configured", "g")
+
+
+def verify(site, http_port):
+    step("Verification")
+    bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    rc, out = run(f"bench --site {site} list-apps", user=BENCH_USER, cwd=bdir, capture=True, check=False)
+    n = len([l for l in out.splitlines() if l.strip()])
+    log(f"Installed apps on site: {n}", "g" if n >= 15 else "y")
+    for url in (f"http://127.0.0.1:{http_port}/", f"http://127.0.0.1:{http_port}/login",
+                f"http://127.0.0.1:{get_bench_port(bdir)}/api/method/ping"):
+        rc, out = run(f"curl -s -o /dev/null -w '%{{http_code}}' -m 10 {url}", capture=True, check=False)
+        code = out.strip().splitlines()[-1] if out.strip() else "000"
+        log(f"  {url} → HTTP {code}", "g" if code.startswith(("2", "3")) else "r")
+
+
+def get_bench_port(bdir):
+    try:
+        cfg = json.load(open(f"{bdir}/sites/common_site_config.json"))
+        return cfg.get("webserver_port", 8000)
+    except Exception:
+        return 8000
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN
+# ─────────────────────────────────────────────────────────────────────────────
+
+def main():
+    global BENCH_DIRNAME
+    ap = argparse.ArgumentParser(description="ERPGenex bare-metal auto installer")
+    ap.add_argument("--github-token", default=os.environ.get("GITHUB_TOKEN", ""),
+                    help="GitHub PAT — optional, only needed for private repos")
+    ap.add_argument("--site-name", default="erpgenex.local.site")
+    ap.add_argument("--admin-password", default="", help="blank = auto-generate")
+    ap.add_argument("--mysql-password", default="", help="MariaDB admin password (blank = auto)")
+    ap.add_argument("--http-port", type=int, default=80)
+    ap.add_argument("--bench-dir", default=BENCH_DIRNAME)
+    args = ap.parse_args()
+
+    BENCH_DIRNAME = args.bench_dir
+    # Token is optional: all core apps are public except erpgenex_maintenance_core.
+    # Without it that one app (and omnexa_fixed_assets which requires it) is skipped.
+    github_token = args.github_token
+
+    admin_pass = args.admin_password or gen_password(20)
+    dbpass = args.mysql_password or gen_password(24)
+
+    t0 = time.time()
+    preflight()
+    ensure_user()
+    install_base_packages()
+    install_node()
+    install_wkhtmltopdf()
+    setup_mariadb(dbpass)
+    setup_git_token(github_token)
+    install_bench()
+    bench_init()
+    get_apps()
+    fix_known_repo_bugs()
+    create_site(args.site_name, admin_pass, dbpass)
+    install_site_apps(args.site_name)
+    finalize_site(args.site_name)
+    setup_production(args.site_name, args.http_port)
+    verify(args.site_name, args.http_port)
+
+    ip = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+    ip = ip[0] if ip else "SERVER_IP"
+    elapsed = int(time.time() - t0)
+
+    print("\n" + "=" * 70)
+    print("  ✅  ERPGenex installation complete")
+    print("=" * 70)
+    print(f"  🌐  URL            : http://{ip}/  (or http://{ip}:{args.http_port}/)")
+    print(f"  🔐  Administrator  : Administrator / {admin_pass}")
+    print(f"  🗄️  MariaDB admin  : {MYSQL_ADMIN_USER} / {dbpass}")
+    print(f"  📁  Bench          : /home/{BENCH_USER}/{BENCH_DIRNAME}")
+    print(f"  ⏱️  Duration        : {elapsed // 60}m {elapsed % 60}s")
+    print("=" * 70)
+    print("  Store these passwords somewhere safe — they are shown once.")
+
+
+if __name__ == "__main__":
+    main()
