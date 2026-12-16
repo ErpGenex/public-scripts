@@ -210,42 +210,150 @@ def install_base_packages():
     log("Base packages installed", "g")
 
 
-def ensure_redis():
-    """Repair Redis RDB persistence. If Redis cannot save snapshots,
-    bench build fails with MISCONF and every get-app/install breaks."""
-    step("Ensure Redis can persist snapshots")
-    for d in ("/var/lib/redis", "/var/log/redis"):
-        run(f"mkdir -p {d}")
-    run("chown -R redis:redis /var/lib/redis /var/log/redis 2>/dev/null || "
-        "chown -R redis-server:redis-server /var/lib/redis /var/log/redis 2>/dev/null || true")
-    # Point redis at the writable dir if no active 'dir' directive exists
-    run("grep -qE '^dir[[:space:]]+' /etc/redis/redis.conf 2>/dev/null || "
-        "echo 'dir /var/lib/redis' >> /etc/redis/redis.conf")
-    run("systemctl restart redis-server 2>/dev/null || systemctl restart redis 2>/dev/null || true")
-    time.sleep(1)
+BENCH_REDIS_PORTS = (11000, 12000, 13000)
 
-    # Functional test: force a snapshot and verify it completes OK
-    subprocess.run(["redis-cli", "BGSAVE"], capture_output=True)
-    ok = False
-    for _ in range(15):
-        time.sleep(1)
-        info = subprocess.run(["redis-cli", "INFO", "persistence"],
-                              capture_output=True, text=True).stdout
-        if "rdb_bgsave_in_progress:0" in info:
-            ok = "rdb_last_bgsave_status:ok" in info
-            break
-    if ok:
-        log("Redis persistence OK", "g")
+
+def _redis_ping(port):
+    try:
+        r = subprocess.run(["redis-cli", "-p", str(port), "PING"],
+                           capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() == "PONG"
+    except Exception:
+        return False
+
+
+def _redis_pid(port):
+    try:
+        out = subprocess.run(["redis-cli", "-p", str(port), "INFO", "server"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            if line.startswith("process_id:"):
+                return int(line.split(":", 1)[1])
+    except Exception:
+        pass
+    return None
+
+
+def _cwd_deleted(pid):
+    try:
+        return "(deleted)" in os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return False
+
+
+def _bench_redis_confs(bdir):
+    """Return {port: (conf_path, rdb_dir)} from config/redis_*.conf."""
+    result = {}
+    for conf in sorted(glob.glob(os.path.join(bdir, "config", "redis_*.conf"))):
+        port = rdir = None
+        try:
+            for line in open(conf):
+                line = line.strip()
+                if line.startswith("port "):
+                    port = line.split(None, 1)[1]
+                elif line.startswith("dir "):
+                    rdir = line.split(None, 1)[1]
+        except OSError:
+            continue
+        if port:
+            result[port] = (conf, rdir)
+    return result
+
+
+def _start_bench_redis(conf, bdir):
+    run(f"runuser -u {BENCH_USER} -- bash -lc "
+        f"'cd {shlex.quote(bdir)} && redis-server {shlex.quote(conf)} --daemonize yes'",
+        check=False)
+
+
+def ensure_bench_redis(bdir):
+    """Repair the bench's OWN redis instances (ports from config/redis_*.conf).
+
+    `bench build`/`new-site`/`install-app`/`migrate` all connect to these —
+    NOT the system redis on 6379. A stale process whose working directory was
+    deleted can never persist → MISCONF → every bench command dies. Since
+    `dir` is a protected config in Redis 7, the only real fix is killing the
+    orphan and starting a fresh daemon with the bench conf.
+    """
+    if not os.path.isdir(os.path.join(bdir, "config")):
         return
+    step("Ensure bench Redis instances can persist snapshots")
+    confs = _bench_redis_confs(bdir)
+    for port, (conf, rdir) in confs.items():
+        if rdir:
+            run(f"mkdir -p {shlex.quote(rdir)} && chown -R {BENCH_USER}:{BENCH_USER} {shlex.quote(rdir)}")
+        if not _redis_ping(port):
+            # Not running — bench needs it NOW for builds/migrate (supervisor
+            # only takes over at `bench setup production`, which shuts these down).
+            log(f"  redis :{port} not running — starting {os.path.basename(conf)}", "y")
+            _start_bench_redis(conf, bdir)
+            time.sleep(1)
+        if not _redis_ping(port):
+            log(f"  WARNING: could not start redis :{port}", "r")
+            continue
+        if _redis_bgsave_ok(port):
+            log(f"  redis :{port} persistence OK", "g")
+            continue
+        # Runtime dir fix (works only when dir isn't protected / process is healthy)
+        if rdir:
+            subprocess.run(["redis-cli", "-p", port, "CONFIG", "SET", "dir", rdir],
+                           capture_output=True, timeout=5)
+        if _redis_bgsave_ok(port):
+            log(f"  redis :{port} persistence repaired (dir fix)", "g")
+            continue
+        free_disk_space()
+        if _redis_bgsave_ok(port):
+            log(f"  redis :{port} persistence repaired (disk cleanup)", "g")
+            continue
+        # Stale/orphaned process (deleted cwd, old bench) — restart fresh.
+        # This is the ONLY reliable fix: `dir` is protected against CONFIG SET.
+        log(f"  redis :{port} cannot persist — restarting with bench config", "y")
+        subprocess.run(["redis-cli", "-p", port, "SHUTDOWN", "NOSAVE"],
+                       capture_output=True, timeout=5)
+        time.sleep(1)
+        _start_bench_redis(conf, bdir)
+        time.sleep(1)
+        if _redis_ping(port) and _redis_bgsave_ok(port):
+            log(f"  redis :{port} persistence repaired (fresh daemon)", "g")
+            continue
+        # Last resort: keep writes enabled so builds/migrate are not blocked
+        subprocess.run(["redis-cli", "-p", port, "CONFIG", "SET",
+                        "stop-writes-on-bgsave-error", "no"], capture_output=True, timeout=5)
+        body = open(conf).read() if os.path.exists(conf) else ""
+        if "stop-writes-on-bgsave-error" not in body:
+            run(f"echo 'stop-writes-on-bgsave-error no' >> {shlex.quote(conf)}", check=False)
+        log(f"  WARNING: redis :{port} still cannot persist — writes enabled; check disk space", "y")
+    # Orphan sweep: bench ports NOT covered by this bench's confs but held by
+    # a redis whose cwd was deleted (leftovers from an older bench).
+    for port in BENCH_REDIS_PORTS:
+        if port in confs:
+            continue
+        pid = _redis_pid(port)
+        if pid and _cwd_deleted(pid):
+            log(f"  killing orphaned redis :{port} (pid {pid}, deleted cwd)", "y")
+            subprocess.run(["redis-cli", "-p", str(port), "SHUTDOWN", "NOSAVE"],
+                           capture_output=True, timeout=5)
 
-    # Last resort: keep Redis accepting writes so builds/migrate are not
-    # blocked by a non-critical persistence problem (e.g. full disk).
-    log("Redis bgsave still failing — disabling stop-writes-on-bgsave-error", "y")
-    subprocess.run(["redis-cli", "CONFIG", "SET", "stop-writes-on-bgsave-error", "no"],
-                   capture_output=True)
-    run("grep -q 'stop-writes-on-bgsave-error' /etc/redis/redis.conf 2>/dev/null || "
-        "echo 'stop-writes-on-bgsave-error no' >> /etc/redis/redis.conf")
-    log("WARNING: Redis cannot persist to disk — check free space and /var/lib/redis ownership", "y")
+
+def clean_stale_symlinks():
+    """Remove dangling symlinks left behind by deleted benches.
+
+    A dead /etc/nginx/conf.d/*.conf symlink makes `nginx -t` fail and kills
+    `bench setup production`. Only DANGLING symlinks are removed — real
+    configs and live links are untouched.
+    """
+    removed = 0
+    for d in ("/etc/nginx/conf.d", "/etc/nginx/sites-enabled", "/etc/supervisor/conf.d"):
+        if not os.path.isdir(d):
+            continue
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            if os.path.islink(p) and not os.path.exists(p):
+                os.remove(p)
+                removed += 1
+                log(f"  removed dangling symlink {p}", "y")
+    if removed:
+        log(f"Cleaned {removed} stale symlinks", "g")
 
 
 def install_node():
@@ -489,59 +597,6 @@ def free_disk_space():
     run("apt-get autoremove -y", check=False)
 
 
-def ensure_bench_redis(bdir):
-    """Repair the bench's OWN redis instances (ports from config/redis_*.conf).
-
-    `bench build`/`new-site` connect to these — NOT the system redis on 6379.
-    Stale or misconfigured instances fail BGSAVE → MISCONF → every build dies.
-    """
-    confdir = os.path.join(bdir, "config")
-    if not os.path.isdir(confdir):
-        return
-    for conf in sorted(glob.glob(os.path.join(confdir, "redis_*.conf"))):
-        port = rdir = None
-        try:
-            for line in open(conf):
-                line = line.strip()
-                if line.startswith("port "):
-                    port = line.split(None, 1)[1]
-                elif line.startswith("dir "):
-                    rdir = line.split(None, 1)[1]
-        except OSError:
-            continue
-        if not port:
-            continue
-        if rdir:
-            run(f"mkdir -p {shlex.quote(rdir)} && chown -R {BENCH_USER}:{BENCH_USER} {shlex.quote(rdir)}")
-        ping = subprocess.run(["redis-cli", "-p", port, "PING"],
-                              capture_output=True, text=True, timeout=5)
-        if ping.stdout.strip() != "PONG":
-            log(f"  redis :{port} not running — bench will start it later", "n")
-            continue
-        if _redis_bgsave_ok(port):
-            log(f"  redis :{port} persistence OK", "g")
-            continue
-        # Runtime dir fix first (covers stale/moved working dirs)
-        if rdir:
-            subprocess.run(["redis-cli", "-p", port, "CONFIG", "SET", "dir", rdir],
-                           capture_output=True, timeout=5)
-        if _redis_bgsave_ok(port):
-            log(f"  redis :{port} persistence repaired (dir fix)", "g")
-            continue
-        # Probably a full disk — free space and retry
-        free_disk_space()
-        if _redis_bgsave_ok(port):
-            log(f"  redis :{port} persistence repaired (disk cleanup)", "g")
-            continue
-        # Last resort: keep writes enabled so builds/migrate are not blocked
-        subprocess.run(["redis-cli", "-p", port, "CONFIG", "SET",
-                        "stop-writes-on-bgsave-error", "no"], capture_output=True, timeout=5)
-        body = open(conf).read() if os.path.exists(conf) else ""
-        if "stop-writes-on-bgsave-error" not in body:
-            run(f"echo 'stop-writes-on-bgsave-error no' >> {shlex.quote(conf)}", check=False)
-        log(f"  WARNING: redis :{port} still cannot persist — writes enabled; check disk space", "y")
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # BENCH ENV REPAIR (copied/broken venvs, missing .pth, apps.txt drift)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -676,7 +731,14 @@ def create_site(site, admin_pass, dbpass):
 def install_site_apps(site):
     step("Install core apps on site (dependency order)")
     bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    # Skip apps already installed — makes re-runs clean and fast
+    rc, out = run(f"bench --site {site} list-apps", user=BENCH_USER, cwd=bdir,
+                  capture=True, check=False)
+    installed = {l.split()[0] for l in out.splitlines() if l.strip()}
     for app in CORE_APPS:
+        if app in installed:
+            log(f"  ✓ {app} already installed", "g")
+            continue
         if not os.path.isdir(f"{bdir}/apps/{app}"):
             log(f"  skip {app} — not in apps/", "y")
             continue
@@ -705,13 +767,22 @@ def finalize_site(site):
 def setup_production(site, http_port):
     step("Production setup (nginx + supervisor)")
     bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    clean_stale_symlinks()
     run_soft(f"bench setup redis", user=BENCH_USER, cwd=bdir)
+    # Stop manually-started bench redis daemons so supervisor's own
+    # redis programs can bind the same ports cleanly.
+    for port in _bench_redis_confs(bdir):
+        subprocess.run(["redis-cli", "-p", port, "SHUTDOWN", "NOSAVE"],
+                       capture_output=True, timeout=5)
+    time.sleep(1)
     # bench setup production must run with sudo; passwordless sudo is configured
     run(f"yes | sudo bench setup production {BENCH_USER}", user=BENCH_USER, cwd=bdir)
     # set-nginx-port prompts y/N when nginx conf already exists — feed yes
     run_soft(f"yes | bench set-nginx-port {site} {http_port}", user=BENCH_USER, cwd=bdir)
     run("nginx -t && systemctl reload nginx && systemctl enable nginx")
     run("supervisorctl reread; supervisorctl update; sleep 3; supervisorctl restart all || supervisorctl start all")
+    # Verify supervisor-managed redis came up healthy
+    ensure_bench_redis(bdir)
     # Open firewall if ufw is active (fresh clients often have it enabled)
     run_soft("ufw status | grep -q 'Status: active' && ufw allow 80/tcp && ufw allow 443/tcp || true")
     time.sleep(5)
@@ -767,7 +838,7 @@ def main():
     preflight()
     ensure_user()
     install_base_packages()
-    ensure_redis()
+    clean_stale_symlinks()
     install_node()
     install_wkhtmltopdf()
     setup_mariadb(dbpass)
