@@ -206,9 +206,7 @@ def setup_mariadb(dbpass):
     step("MariaDB admin user")
     # Wait for socket
     for _ in range(30):
-        if run_soft("mysqladmin ping", check=False) or subprocess.run(
-            ["mysqladmin", "ping"], capture_output=True
-        ).returncode == 0:
+        if subprocess.run(["mysqladmin", "ping"], capture_output=True).returncode == 0:
             break
         time.sleep(2)
     sql = (
@@ -253,7 +251,7 @@ def setup_git_token(token):
 def install_bench():
     step("Install bench CLI")
     # pipx preferred (PEP-668 safe on Ubuntu 24.04); fallback pip
-    if not run_soft("runuser -u frappeuser -- bash -lc 'command -v bench'", check=False):
+    if not run_soft("runuser -u frappeuser -- bash -lc 'command -v bench'"):
         if not shutil.which("pipx"):
             run("apt-get install -y pipx")
         run("runuser -u frappeuser -- bash -lc 'pipx install frappe-bench && pipx ensurepath'", user=None)
