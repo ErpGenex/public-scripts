@@ -319,9 +319,15 @@ def setup_mariadb(dbpass):
             break
         time.sleep(2)
     sql = (
-        f"CREATE USER IF NOT EXISTS '{MYSQL_ADMIN_USER}'@'localhost' IDENTIFIED BY '{dbpass}';"
-        f"CREATE USER IF NOT EXISTS '{MYSQL_ADMIN_USER}'@'127.0.0.1' IDENTIFIED BY '{dbpass}';"
-        f"CREATE USER IF NOT EXISTS '{MYSQL_ADMIN_USER}'@'%' IDENTIFIED BY '{dbpass}';"
+        f"CREATE USER IF NOT EXISTS '{MYSQL_ADMIN_USER}'@'localhost';"
+        f"CREATE USER IF NOT EXISTS '{MYSQL_ADMIN_USER}'@'127.0.0.1';"
+        f"CREATE USER IF NOT EXISTS '{MYSQL_ADMIN_USER}'@'%';"
+        # ALTER (not just CREATE IF NOT EXISTS) so re-runs always sync the
+        # password to the one generated this run — user is only a
+        # site-creation admin, existing site DB users are unaffected.
+        f"ALTER USER '{MYSQL_ADMIN_USER}'@'localhost' IDENTIFIED BY '{dbpass}';"
+        f"ALTER USER '{MYSQL_ADMIN_USER}'@'127.0.0.1' IDENTIFIED BY '{dbpass}';"
+        f"ALTER USER '{MYSQL_ADMIN_USER}'@'%' IDENTIFIED BY '{dbpass}';"
         f"GRANT ALL PRIVILEGES ON *.* TO '{MYSQL_ADMIN_USER}'@'localhost' WITH GRANT OPTION;"
         f"GRANT ALL PRIVILEGES ON *.* TO '{MYSQL_ADMIN_USER}'@'127.0.0.1' WITH GRANT OPTION;"
         f"GRANT ALL PRIVILEGES ON *.* TO '{MYSQL_ADMIN_USER}'@'%' WITH GRANT OPTION;"
