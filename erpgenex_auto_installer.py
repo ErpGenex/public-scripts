@@ -82,9 +82,11 @@ def step(title):
 
 
 def run(cmd, user=None, check=True, capture=False, cwd=None):
-    """Run shell command. If user given, run as that user via runuser."""
+    """Run shell command. If user given, run as that user via runuser
+    from THEIR home dir (avoids permission surprises like /root/apps)."""
     if user and user != "root":
-        inner = f"cd {shlex.quote(cwd)} && {cmd}" if cwd else cmd
+        workdir = cwd or f"/home/{user}"
+        inner = f"cd {shlex.quote(workdir)} && {cmd}"
         cmd = f"runuser -u {user} -- bash -lc {shlex.quote(inner)}"
     log(f"  $ {cmd if len(cmd) < 160 else cmd[:160]+'...'}", "n")
     kw = dict(shell=True, executable="/bin/bash")
@@ -103,12 +105,8 @@ def run(cmd, user=None, check=True, capture=False, cwd=None):
 
 
 def run_soft(cmd, user=None, cwd=None):
-    """Run command, never abort on failure."""
-    try:
-        run(cmd, user=user, check=False, cwd=cwd)
-        return True
-    except SystemExit:
-        return False
+    """Run command, never abort — returns True only on rc==0."""
+    return run(cmd, user=user, check=False, cwd=cwd) == 0
 
 
 def gen_password(n=20):
