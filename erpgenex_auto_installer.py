@@ -198,8 +198,52 @@ def install_wkhtmltopdf():
 # MARIADB
 # ─────────────────────────────────────────────────────────────────────────────
 
-def mysql_root_sql(sql, dbpass):
-    run(f"mysql -u {MYSQL_ADMIN_USER} -p{dbpass} -e {shlex.quote(sql)}")
+def mysql_exec(sql):
+    """Run SQL as a privileged MySQL/MariaDB user.
+
+    Handles three real-world states:
+      1. fresh server  → root via unix_socket works
+      2. hardened db   → /etc/mysql/debian.cnf maintenance account works
+      3. unknown root password → reset root to unix_socket via
+         skip-grant-tables (data is NOT touched, only root auth)
+    """
+    if subprocess.run(["mysql", "-e", "SELECT 1"], capture_output=True).returncode == 0:
+        run(f"mysql -e {shlex.quote(sql)}")
+        return
+
+    if os.path.exists("/etc/mysql/debian.cnf"):
+        log("root socket auth unavailable — using debian-sys-maint credentials", "y")
+        run(f"mysql --defaults-file=/etc/mysql/debian.cnf -e {shlex.quote(sql)}")
+        return
+
+    log("MySQL root access unknown — resetting root auth via skip-grant-tables", "y")
+    run("systemctl stop mariadb.socket mariadb 2>/dev/null || systemctl stop mysql mysql.socket 2>/dev/null || true")
+    subprocess.Popen(
+        "(mariadbd-safe --skip-grant-tables || mysqld_safe --skip-grant-tables) "
+        ">/tmp/mariadb-safe.log 2>&1",
+        shell=True, executable="/bin/bash",
+    )
+    for _ in range(30):
+        if subprocess.run(["mysqladmin", "ping"], capture_output=True).returncode == 0:
+            break
+        time.sleep(2)
+    else:
+        raise SystemExit("Could not start mariadbd-safe --skip-grant-tables")
+
+    recovery = (
+        "FLUSH PRIVILEGES;"
+        "ALTER USER 'root'@'localhost' IDENTIFIED VIA unix_socket;"
+        "FLUSH PRIVILEGES;"
+    )
+    run(f"mysql -e {shlex.quote(recovery)}")
+    run("mysqladmin shutdown 2>/dev/null || pkill -f mariadbd-safe || true")
+    time.sleep(3)
+    run("systemctl start mariadb.socket mariadb 2>/dev/null || systemctl start mysql mysql.socket 2>/dev/null || systemctl start mariadb || true")
+    for _ in range(30):
+        if subprocess.run(["mysql", "-e", "SELECT 1"], capture_output=True).returncode == 0:
+            break
+        time.sleep(2)
+    run(f"mysql -e {shlex.quote(sql)}")
 
 
 def setup_mariadb(dbpass):
@@ -218,8 +262,9 @@ def setup_mariadb(dbpass):
         f"GRANT ALL PRIVILEGES ON *.* TO '{MYSQL_ADMIN_USER}'@'%' WITH GRANT OPTION;"
         "FLUSH PRIVILEGES;"
     )
-    # root via unix_socket works on fresh Ubuntu/Debian
-    run(f"mysql -e {shlex.quote(sql)}")
+    # root via unix_socket on fresh servers; debian-sys-maint or
+    # skip-grant-tables recovery on servers with an existing/hardened DB
+    mysql_exec(sql)
     # utf8mb4 defaults
     run("bash -c \"grep -q character-set-server /etc/mysql/my.cnf || cat >> /etc/mysql/my.cnf <<'EOF'\n"
         "[mysqld]\ncharacter-set-server = utf8mb4\ncollation-server = utf8mb4_unicode_ci\n"
