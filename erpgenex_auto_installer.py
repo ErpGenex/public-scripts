@@ -15,8 +15,10 @@ Requirements: Ubuntu 22.04/24.04 (or Debian 12+), Python 3.8+, internet access.
 """
 
 import argparse
+import glob
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -119,20 +121,61 @@ def gen_password(n=20):
 # PRE-FLIGHT
 # ─────────────────────────────────────────────────────────────────────────────
 
+def detect_os():
+    """Return (name, version) — works on Ubuntu AND Debian, with or without lsb_release."""
+    try:
+        out = subprocess.run(["lsb_release", "-is"], capture_output=True, text=True).stdout.strip()
+        ver = subprocess.run(["lsb_release", "-rs"], capture_output=True, text=True).stdout.strip()
+        if out:
+            return out, ver
+    except FileNotFoundError:
+        pass
+    # Fallback: /etc/os-release (always present on modern distros)
+    name = ver = ""
+    try:
+        for line in open("/etc/os-release"):
+            if line.startswith("ID_LIKE=") or line.startswith("ID="):
+                k, _, v = line.strip().partition("=")
+                v = v.strip('"')
+                if k == "ID":
+                    name = v.capitalize()
+                elif not name:
+                    name = v.capitalize()
+            if line.startswith("VERSION_ID="):
+                ver = line.split("=", 1)[1].strip('"')
+    except Exception:
+        pass
+    return name, ver
+
+
 def preflight():
     step("Pre-flight checks")
     if os.geteuid() != 0:
         sys.exit("ERROR: must run as root (sudo python3 ...)")
     if not sys.platform.startswith("linux"):
         sys.exit("ERROR: Linux only")
+    os_name, os_ver = detect_os()
+    if os_name not in ("Ubuntu", "Debian"):
+        log(f"WARNING: OS '{os_name}' not officially supported (Ubuntu/Debian expected)", "y")
+    log(f"OS: {os_name} {os_ver} | arch: {os.uname().machine}", "g")
+
+    # Python >= 3.10 required for Frappe v15 (Debian 12 ships 3.11 — OK)
+    pv = sys.version_info
+    if (pv.major, pv.minor) < (3, 10):
+        sys.exit(f"ERROR: Python {pv.major}.{pv.minor} too old — Frappe v15 needs >= 3.10")
+
+    # Resources sanity check (warnings only)
     try:
-        out = subprocess.run(["lsb_release", "-is"], capture_output=True, text=True).stdout.strip()
-        ver = subprocess.run(["lsb_release", "-rs"], capture_output=True, text=True).stdout.strip()
-    except FileNotFoundError:
-        out = ver = ""
-    if out not in ("Ubuntu", "Debian"):
-        log(f"WARNING: OS '{out}' not officially supported (Ubuntu/Debian expected)", "y")
-    log(f"OS: {out} {ver} | arch: {os.uname().machine}", "g")
+        disk = os.statvfs("/")
+        free_gb = (disk.f_bavail * disk.f_frsize) / 1e9
+        if free_gb < 15:
+            log(f"WARNING: only {free_gb:.0f}GB free disk — installation needs ~10GB+", "y")
+        mem = open("/proc/meminfo").read()
+        mb = int([l.split()[1] for l in mem.splitlines() if l.startswith("MemTotal")][0]) // 1024
+        if mb < 4000:
+            log(f"WARNING: only {mb}MB RAM — build/migrate will be very slow", "y")
+    except Exception:
+        pass
 
 
 def ensure_user():
@@ -155,22 +198,32 @@ def ensure_user():
 def install_base_packages():
     step("System packages (apt)")
     run("apt-get update -y")
-    run("DEBIAN_FRONTEND=noninteractive apt-get install -y software-properties-common "
+    run("DEBIAN_FRONTEND=noninteractive apt-get install -y software-properties-common lsb-release "
         "git curl wget ca-certificates build-essential pkg-config "
         "python3 python3-dev python3-venv python3-pip python3-setuptools "
         "redis-server supervisor nginx mariadb-server mariadb-client "
         "default-libmysqlclient-dev libffi-dev libssl-dev "
         "fontconfig libxrender1 xfonts-75dpi xfonts-base xvfb")
-    run("systemctl enable --now mariadb redis-server supervisor nginx 2>/dev/null || true")
+    run("systemctl enable --now mariadb redis-server supervisor nginx 2>/dev/null || "
+        "systemctl enable --now mysql redis-server supervisor nginx 2>/dev/null || true")
     log("Base packages installed", "g")
 
 
 def install_node():
     step("Node.js 20 + Yarn")
+    need_install = True
     if shutil.which("node"):
         v = subprocess.run(["node", "-v"], capture_output=True, text=True).stdout.strip()
-        log(f"node already installed: {v}", "g")
-    else:
+        try:
+            major = int(v.lstrip("v").split(".")[0])
+            if major >= 18:
+                log(f"node already installed: {v}", "g")
+                need_install = False
+            else:
+                log(f"node {v} too old (<18) — installing Node 20", "y")
+        except Exception:
+            pass
+    if need_install:
         run("curl -fsSL https://deb.nodesource.com/setup_20.x | bash -")
         run("DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs")
     if not shutil.which("yarn"):
@@ -217,7 +270,9 @@ def mysql_exec(sql):
         return
 
     log("MySQL root access unknown — resetting root auth via skip-grant-tables", "y")
-    run("systemctl stop mariadb.socket mariadb 2>/dev/null || systemctl stop mysql mysql.socket 2>/dev/null || true")
+    run("systemctl stop mariadb.socket mariadb 2>/dev/null || "
+        "systemctl stop mysql mysql.socket 2>/dev/null || "
+        "service mariadb stop 2>/dev/null || service mysql stop 2>/dev/null || true")
     subprocess.Popen(
         "(mariadbd-safe --skip-grant-tables || mysqld_safe --skip-grant-tables) "
         ">/tmp/mariadb-safe.log 2>&1",
@@ -238,7 +293,10 @@ def mysql_exec(sql):
     run(f"mysql -e {shlex.quote(recovery)}")
     run("mysqladmin shutdown 2>/dev/null || pkill -f mariadbd-safe || true")
     time.sleep(3)
-    run("systemctl start mariadb.socket mariadb 2>/dev/null || systemctl start mysql mysql.socket 2>/dev/null || systemctl start mariadb || true")
+    run("systemctl start mariadb.socket mariadb 2>/dev/null || "
+        "systemctl start mysql mysql.socket 2>/dev/null || "
+        "systemctl start mariadb 2>/dev/null || "
+        "service mariadb start 2>/dev/null || service mysql start 2>/dev/null || true")
     for _ in range(30):
         if subprocess.run(["mysql", "-e", "SELECT 1"], capture_output=True).returncode == 0:
             break
@@ -352,6 +410,81 @@ def get_apps():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# BENCH ENV REPAIR (copied/broken venvs, missing .pth, apps.txt drift)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def repair_bench_env():
+    """Make an existing bench env point at THIS bench's apps.
+
+    Handles the real-world case where env/ was copied from another bench:
+    every app .pth then resolves to the WRONG apps/ directory (this exact
+    bug broke app installs on a production server). Also creates missing
+    .pth entries for apps cloned manually and syncs sites/apps.txt.
+    """
+    step("Verify bench env → apps paths")
+    bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    env = f"{bdir}/env"
+    sps = glob.glob(f"{env}/lib/python*/site-packages")
+    if not sps:
+        log("  no env/site-packages yet — nothing to repair", "g")
+        return
+    sp = sps[0]
+    correct_prefix = f"/home/{BENCH_USER}/{BENCH_DIRNAME}/apps/"
+    changed = created = 0
+
+    # 1) Rewrite .pth files that point at a DIFFERENT bench's apps dir
+    for pth in glob.glob(f"{sp}/*.pth"):
+        try:
+            content = open(pth, encoding="utf-8").read()
+        except Exception:
+            continue
+        if "/apps/" not in content:
+            continue
+        # normalize: any /home/<user>/<bench>/apps/ → ours
+        new = re.sub(r"/home/[^/\s]+/[^/\s]+/apps/", correct_prefix, content)
+        if new != content:
+            open(pth, "w", encoding="utf-8").write(new)
+            changed += 1
+            log(f"  fixed path: {os.path.basename(pth)}", "y")
+
+    # 2) Ensure every app in apps/ has a .pth entry
+    apps_dir = f"{bdir}/apps"
+    for app in sorted(os.listdir(apps_dir)) if os.path.isdir(apps_dir) else []:
+        app_path = f"{apps_dir}/{app}"
+        if not os.path.isdir(app_path) or app in ("frappe",):
+            continue
+        pth = f"{sp}/{app}.pth"
+        if os.path.exists(pth):
+            content = open(pth, encoding="utf-8").read()
+            if correct_prefix + app not in content:
+                open(pth, "w", encoding="utf-8").write(correct_prefix + app + "\n")
+                changed += 1
+        else:
+            open(pth, "w", encoding="utf-8").write(correct_prefix + app + "\n")
+            created += 1
+            log(f"  created .pth: {app}", "y")
+    # frappe too (it has its own .pth convention)
+    frappe_pth = f"{sp}/frappe.pth"
+    if not os.path.exists(frappe_pth):
+        open(frappe_pth, "w", encoding="utf-8").write(correct_prefix + "frappe\n")
+        created += 1
+
+    # 3) Sync sites/apps.txt with apps/ dirs
+    apps_txt = f"{bdir}/sites/apps.txt"
+    if os.path.exists(apps_txt):
+        existing = set(open(apps_txt).read().split())
+        missing = [a for a in os.listdir(apps_dir)
+                   if os.path.isdir(f"{apps_dir}/{a}") and a not in existing]
+        if missing:
+            with open(apps_txt, "a") as f:
+                for a in missing:
+                    f.write(a + "\n")
+            log(f"  apps.txt += {missing}", "y")
+
+    log(f"env repair done ({changed} fixed, {created} created)", "g")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # KNOWN REPO FIX (pipeline_lead.py truncated upstream — remove when fixed)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -393,7 +526,9 @@ def create_site(site, admin_pass, dbpass):
     bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
     site_dir = f"{bdir}/sites/{site}"
     if os.path.isdir(site_dir):
-        log(f"Site {site} already exists — skipping new-site", "y")
+        log(f"Site {site} already exists — reusing it (admin password unchanged)", "y")
+        run_soft(f"bench --site {site} set-config omnexa_platform erpgenex",
+                 user=BENCH_USER, cwd=bdir)
         return
     run(
         f"bench new-site {site} "
@@ -444,6 +579,8 @@ def setup_production(site, http_port):
     run_soft(f"yes | bench set-nginx-port {site} {http_port}", user=BENCH_USER, cwd=bdir)
     run("nginx -t && systemctl reload nginx && systemctl enable nginx")
     run("supervisorctl reread; supervisorctl update; sleep 3; supervisorctl restart all || supervisorctl start all")
+    # Open firewall if ufw is active (fresh clients often have it enabled)
+    run_soft("ufw status | grep -q 'Status: active' && ufw allow 80/tcp && ufw allow 443/tcp || true")
     time.sleep(5)
     log("Production services configured", "g")
 
@@ -504,6 +641,7 @@ def main():
     install_bench()
     bench_init()
     get_apps()
+    repair_bench_env()
     fix_known_repo_bugs()
     create_site(args.site_name, admin_pass, dbpass)
     install_site_apps(args.site_name)
