@@ -210,6 +210,44 @@ def install_base_packages():
     log("Base packages installed", "g")
 
 
+def ensure_redis():
+    """Repair Redis RDB persistence. If Redis cannot save snapshots,
+    bench build fails with MISCONF and every get-app/install breaks."""
+    step("Ensure Redis can persist snapshots")
+    for d in ("/var/lib/redis", "/var/log/redis"):
+        run(f"mkdir -p {d}")
+    run("chown -R redis:redis /var/lib/redis /var/log/redis 2>/dev/null || "
+        "chown -R redis-server:redis-server /var/lib/redis /var/log/redis 2>/dev/null || true")
+    # Point redis at the writable dir if no active 'dir' directive exists
+    run("grep -qE '^dir[[:space:]]+' /etc/redis/redis.conf 2>/dev/null || "
+        "echo 'dir /var/lib/redis' >> /etc/redis/redis.conf")
+    run("systemctl restart redis-server 2>/dev/null || systemctl restart redis 2>/dev/null || true")
+    time.sleep(1)
+
+    # Functional test: force a snapshot and verify it completes OK
+    subprocess.run(["redis-cli", "BGSAVE"], capture_output=True)
+    ok = False
+    for _ in range(15):
+        time.sleep(1)
+        info = subprocess.run(["redis-cli", "INFO", "persistence"],
+                              capture_output=True, text=True).stdout
+        if "rdb_bgsave_in_progress:0" in info:
+            ok = "rdb_last_bgsave_status:ok" in info
+            break
+    if ok:
+        log("Redis persistence OK", "g")
+        return
+
+    # Last resort: keep Redis accepting writes so builds/migrate are not
+    # blocked by a non-critical persistence problem (e.g. full disk).
+    log("Redis bgsave still failing — disabling stop-writes-on-bgsave-error", "y")
+    subprocess.run(["redis-cli", "CONFIG", "SET", "stop-writes-on-bgsave-error", "no"],
+                   capture_output=True)
+    run("grep -q 'stop-writes-on-bgsave-error' /etc/redis/redis.conf 2>/dev/null || "
+        "echo 'stop-writes-on-bgsave-error no' >> /etc/redis/redis.conf")
+    log("WARNING: Redis cannot persist to disk — check free space and /var/lib/redis ownership", "y")
+
+
 def install_node():
     step("Node.js 20 + Yarn")
     need_install = True
@@ -416,7 +454,11 @@ def get_apps():
     for app in CORE_APPS:
         app_path = f"{bdir}/apps/{app}"
         if os.path.isdir(app_path):
-            log(f"  ✓ {app} already present", "g")
+            # A previous run may have cloned but failed before pip install
+            # (e.g. the Redis MISCONF build failure) — make sure it's importable.
+            log(f"  ✓ {app} already present — ensuring editable install", "g")
+            run_soft(f"env/bin/python -m pip install -e apps/{app} --quiet",
+                     user=BENCH_USER, cwd=bdir)
             continue
         url = f"{ORG}/{app}.git"
         ok = run_soft(f"bench get-app {url} --branch {BRANCH}", user=BENCH_USER, cwd=bdir)
@@ -650,6 +692,7 @@ def main():
     preflight()
     ensure_user()
     install_base_packages()
+    ensure_redis()
     install_node()
     install_wkhtmltopdf()
     setup_mariadb(dbpass)
