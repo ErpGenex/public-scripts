@@ -86,7 +86,10 @@ def run(cmd, user=None, check=True, capture=False, cwd=None):
     from THEIR home dir (avoids permission surprises like /root/apps)."""
     if user and user != "root":
         workdir = cwd or f"/home/{user}"
-        inner = f"cd {shlex.quote(workdir)} && {cmd}"
+        # Never allow interactive credential prompts — private repos without
+        # a token must FAIL FAST, not hang the unattended installer.
+        inner = (f"export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false; "
+                 f"cd {shlex.quote(workdir)} && {cmd}")
         cmd = f"runuser -u {user} -- bash -lc {shlex.quote(inner)}"
     log(f"  $ {cmd if len(cmd) < 160 else cmd[:160]+'...'}", "n")
     kw = dict(shell=True, executable="/bin/bash")
