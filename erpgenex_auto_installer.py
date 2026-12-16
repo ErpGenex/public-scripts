@@ -467,6 +467,81 @@ def get_apps():
     log("App fetch done", "g")
 
 
+def _redis_bgsave_ok(port, timeout=15):
+    """Force an RDB snapshot on redis :port and verify it succeeds."""
+    subprocess.run(["redis-cli", "-p", port, "BGSAVE"], capture_output=True, timeout=10)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(1)
+        info = subprocess.run(["redis-cli", "-p", port, "INFO", "persistence"],
+                              capture_output=True, text=True, timeout=10).stdout
+        if "rdb_bgsave_in_progress:0" in info:
+            return "rdb_last_bgsave_status:ok" in info
+    return False
+
+
+def free_disk_space():
+    """Best-effort cleanup when Redis can't persist (usually a full disk)."""
+    log("Freeing disk space (apt cache, journals, user caches)...", "y")
+    run("apt-get clean", check=False)
+    run("journalctl --vacuum-size=100M", check=False)
+    run(f"rm -rf /root/.cache /home/{BENCH_USER}/.cache /tmp/installer* 2>/dev/null || true", check=False)
+    run("apt-get autoremove -y", check=False)
+
+
+def ensure_bench_redis(bdir):
+    """Repair the bench's OWN redis instances (ports from config/redis_*.conf).
+
+    `bench build`/`new-site` connect to these — NOT the system redis on 6379.
+    Stale or misconfigured instances fail BGSAVE → MISCONF → every build dies.
+    """
+    confdir = os.path.join(bdir, "config")
+    if not os.path.isdir(confdir):
+        return
+    for conf in sorted(glob.glob(os.path.join(confdir, "redis_*.conf"))):
+        port = rdir = None
+        try:
+            for line in open(conf):
+                line = line.strip()
+                if line.startswith("port "):
+                    port = line.split(None, 1)[1]
+                elif line.startswith("dir "):
+                    rdir = line.split(None, 1)[1]
+        except OSError:
+            continue
+        if not port:
+            continue
+        if rdir:
+            run(f"mkdir -p {shlex.quote(rdir)} && chown -R {BENCH_USER}:{BENCH_USER} {shlex.quote(rdir)}")
+        ping = subprocess.run(["redis-cli", "-p", port, "PING"],
+                              capture_output=True, text=True, timeout=5)
+        if ping.stdout.strip() != "PONG":
+            log(f"  redis :{port} not running — bench will start it later", "n")
+            continue
+        if _redis_bgsave_ok(port):
+            log(f"  redis :{port} persistence OK", "g")
+            continue
+        # Runtime dir fix first (covers stale/moved working dirs)
+        if rdir:
+            subprocess.run(["redis-cli", "-p", port, "CONFIG", "SET", "dir", rdir],
+                           capture_output=True, timeout=5)
+        if _redis_bgsave_ok(port):
+            log(f"  redis :{port} persistence repaired (dir fix)", "g")
+            continue
+        # Probably a full disk — free space and retry
+        free_disk_space()
+        if _redis_bgsave_ok(port):
+            log(f"  redis :{port} persistence repaired (disk cleanup)", "g")
+            continue
+        # Last resort: keep writes enabled so builds/migrate are not blocked
+        subprocess.run(["redis-cli", "-p", port, "CONFIG", "SET",
+                        "stop-writes-on-bgsave-error", "no"], capture_output=True, timeout=5)
+        body = open(conf).read() if os.path.exists(conf) else ""
+        if "stop-writes-on-bgsave-error" not in body:
+            run(f"echo 'stop-writes-on-bgsave-error no' >> {shlex.quote(conf)}", check=False)
+        log(f"  WARNING: redis :{port} still cannot persist — writes enabled; check disk space", "y")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # BENCH ENV REPAIR (copied/broken venvs, missing .pth, apps.txt drift)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -699,9 +774,12 @@ def main():
     setup_git_token(github_token)
     install_bench()
     bench_init()
+    ensure_bench_redis(f"/home/{BENCH_USER}/{BENCH_DIRNAME}")
     get_apps()
     repair_bench_env()
     fix_known_repo_bugs()
+    # Re-check: bench redis processes may have (re)started during get-app
+    ensure_bench_redis(f"/home/{BENCH_USER}/{BENCH_DIRNAME}")
     create_site(args.site_name, admin_pass, dbpass)
     install_site_apps(args.site_name)
     finalize_site(args.site_name)
