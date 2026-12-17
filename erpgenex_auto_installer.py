@@ -836,6 +836,16 @@ def finalize_site(site):
     run_soft(f"bench --site {site} scheduler enable", user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} scheduler resume", user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} set-config enable_scheduler 1", user=BENCH_USER, cwd=bdir)
+    # Workspace `content` JSON is built during app install/migrate and can end
+    # up with section headers but no shortcut blocks (links land later or the
+    # builder runs before they sync) — desk then renders empty sections.
+    # omnexa_core ships a repair that rebuilds shortcuts+content from ws.links.
+    run_soft(
+        f"bench --site {site} execute "
+        f"omnexa_core.omnexa_core.workspace_repair.repair_all_empty_public_workspaces "
+        f"--kwargs '{{\"save\": True}}'",
+        user=BENCH_USER, cwd=bdir)
+    run_soft(f"bench --site {site} clear-cache", user=BENCH_USER, cwd=bdir)
     log("migrate/build/cache done", "g")
 
 
