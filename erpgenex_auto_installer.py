@@ -826,6 +826,13 @@ def finalize_site(site):
     # node is system-wide; bench build needs it on PATH (login shell has it)
     run_soft(f"bench build", user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} clear-cache", user=BENCH_USER, cwd=bdir)
+    # Without the setup-wizard UI, desktop:home_page stays "setup-wizard" while
+    # setup_complete=1 — desk boot then bounces /app → setup-wizard → /app in
+    # an infinite reload loop. The wizard itself sets this on completion.
+    run_soft(
+        f"bench --site {site} execute frappe.db.set_default "
+        f"--kwargs '{{\"key\": \"desktop:home_page\", \"val\": \"workspace\"}}'",
+        user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} scheduler enable", user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} scheduler resume", user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} set-config enable_scheduler 1", user=BENCH_USER, cwd=bdir)
