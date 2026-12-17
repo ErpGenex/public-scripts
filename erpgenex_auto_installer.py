@@ -807,6 +807,9 @@ def install_site_apps(site):
         if app != "frappe" and not os.path.isdir(f"{bdir}/apps/{app}"):
             log(f"  WARNING: '{app}' installed on site but code missing in apps/ "
                 f"(private repo? needs --github-token) — migrate WILL fail", "r")
+    # Redis must be healthy before heavy install writes — MISCONF here is
+    # what left a half-installed app on a previous run.
+    ensure_bench_redis(bdir)
     for app in CORE_APPS:
         if app in installed:
             log(f"  ✓ {app} already installed", "g")
@@ -814,8 +817,40 @@ def install_site_apps(site):
         if not os.path.isdir(f"{bdir}/apps/{app}"):
             log(f"  skip {app} — not in apps/", "y")
             continue
-        ok = run_soft(f"bench --site {site} install-app {app}", user=BENCH_USER, cwd=bdir)
+        # Transient failures happen (e.g. Redis MISCONF mid-install leaves a
+        # half-written Module Def). Retry twice, repairing redis between
+        # attempts, before declaring the app failed.
+        ok = False
+        for attempt in range(3):
+            if attempt:
+                ensure_bench_redis(bdir)
+                # A failed install-app leaves partial rows (observed:
+                # tabModule Def) that make the retry die on duplicates.
+                # Module Def rows are keyed by app_name — safe to clear.
+                sql_file = f"/tmp/cleanup_{app}.sql"
+                with open(sql_file, "w") as f:
+                    f.write(f"delete from `tabModule Def` where app_name='{app}';\n")
+                run_soft(f"bench --site {site} mariadb < {sql_file}",
+                         user=BENCH_USER, cwd=bdir)
+                time.sleep(5)
+            ok = run_soft(f"bench --site {site} install-app {app}",
+                          user=BENCH_USER, cwd=bdir)
+            if ok:
+                break
+            log(f"  retry {app} ({attempt + 1}/3)", "y")
         log(f"  {'✓' if ok else '✗'} {app}", "g" if ok else "r")
+    # Final gate: every core app must be installed or the site is broken.
+    # Re-check instead of trusting install-app exit codes.
+    rc, out = run(f"bench --site {site} list-apps", user=BENCH_USER, cwd=bdir,
+                  capture=True, check=False)
+    installed = {l.split()[0] for l in out.splitlines() if l.strip()}
+    missing = [a for a in CORE_APPS
+               if os.path.isdir(f"{bdir}/apps/{a}") and a not in installed]
+    if missing:
+        raise SystemExit(
+            f"FATAL: core apps failed to install on {site}: {', '.join(missing)}\n"
+            "Check /root/installer_rerun*.log and bench logs, fix the cause, "
+            "then re-run the installer — it resumes where it stopped.")
     log("App installation pass complete", "g")
 
 
