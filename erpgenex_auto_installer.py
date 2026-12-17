@@ -709,12 +709,77 @@ def fix_known_repo_bugs():
 # SITE + APPS
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _mysql_scalar(sql):
+    """Run a read query as privileged mysql; return stdout or None."""
+    for prefix in (["mysql"], ["mysql", "--defaults-file=/etc/mysql/debian.cnf"]):
+        try:
+            p = subprocess.run(prefix + ["-N", "-e", sql],
+                               capture_output=True, text=True, timeout=15)
+            if p.returncode == 0:
+                return p.stdout.strip()
+        except Exception:
+            continue
+    return None
+
+
+def sync_site_db_credentials(site, admin_pass, dbpass):
+    """Ensure the site's MySQL user password matches site_config.json.
+
+    A previous aborted `bench new-site` can leave the DB user with a stale
+    password (CREATE USER IF NOT EXISTS never updates it) → every bench
+    command fails with 'Access denied'. We have admin access, so resync.
+    """
+    bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    cfg_path = f"{bdir}/sites/{site}/site_config.json"
+    try:
+        cfg = json.load(open(cfg_path))
+    except Exception:
+        return
+    db_name, db_pass = cfg.get("db_name"), cfg.get("db_password")
+    if not db_name or not db_pass:
+        return
+    probe = subprocess.run(
+        ["mysql", f"-u{db_name}", f"-p{db_pass}", "-e", "SELECT 1"],
+        capture_output=True, timeout=15)
+    if probe.returncode != 0:
+        log(f"  site DB credentials mismatch — resyncing user '{db_name}'", "y")
+        esc = db_pass.replace("'", "''")
+        mysql_exec(
+            f"CREATE USER IF NOT EXISTS '{db_name}'@'localhost';"
+            f"CREATE USER IF NOT EXISTS '{db_name}'@'127.0.0.1';"
+            f"ALTER USER '{db_name}'@'localhost' IDENTIFIED BY '{esc}';"
+            f"ALTER USER '{db_name}'@'127.0.0.1' IDENTIFIED BY '{esc}';"
+            f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{db_name}'@'localhost';"
+            f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{db_name}'@'127.0.0.1';"
+            "FLUSH PRIVILEGES;")
+    # Does the database itself exist? If a previous run died before
+    # setup_database, the schema is missing entirely.
+    exists = _mysql_scalar(
+        f"SELECT SCHEMA_NAME FROM information_schema.SCHEMATA "
+        f"WHERE SCHEMA_NAME='{db_name}'")
+    if exists == db_name:
+        return
+    if exists is None:
+        log("  could not verify site database — leaving site dir untouched", "y")
+        return
+    log(f"  database '{db_name}' missing — site dir is a failed artifact", "y")
+    bad = f"{bdir}/sites/{site}"
+    os.rename(bad, f"{bad}.broken-{int(time.time())}")
+    run(
+        f"bench new-site {site} "
+        f"--db-root-username {MYSQL_ADMIN_USER} --db-root-password {dbpass} "
+        f"--admin-password {admin_pass}",
+        user=BENCH_USER, cwd=bdir,
+    )
+
+
 def create_site(site, admin_pass, dbpass):
     step(f"Create site '{site}'")
     bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
     site_dir = f"{bdir}/sites/{site}"
     if os.path.isdir(site_dir):
         log(f"Site {site} already exists — reusing it (admin password unchanged)", "y")
+        sync_site_db_credentials(site, admin_pass, dbpass)
         run_soft(f"bench --site {site} set-config omnexa_platform erpgenex",
                  user=BENCH_USER, cwd=bdir)
         return
@@ -724,6 +789,7 @@ def create_site(site, admin_pass, dbpass):
         f"--admin-password {admin_pass}",
         user=BENCH_USER, cwd=bdir,
     )
+    sync_site_db_credentials(site, admin_pass, dbpass)
     run(f"bench --site {site} set-config omnexa_platform erpgenex", user=BENCH_USER, cwd=bdir)
     log("Site created", "g")
 
@@ -735,6 +801,12 @@ def install_site_apps(site):
     rc, out = run(f"bench --site {site} list-apps", user=BENCH_USER, cwd=bdir,
                   capture=True, check=False)
     installed = {l.split()[0] for l in out.splitlines() if l.strip()}
+    # DB may contain apps whose code is missing (private repo, no token) —
+    # migrate will crash on them, so warn loudly up front.
+    for app in sorted(installed):
+        if app != "frappe" and not os.path.isdir(f"{bdir}/apps/{app}"):
+            log(f"  WARNING: '{app}' installed on site but code missing in apps/ "
+                f"(private repo? needs --github-token) — migrate WILL fail", "r")
     for app in CORE_APPS:
         if app in installed:
             log(f"  ✓ {app} already installed", "g")
@@ -795,11 +867,18 @@ def verify(site, http_port):
     rc, out = run(f"bench --site {site} list-apps", user=BENCH_USER, cwd=bdir, capture=True, check=False)
     n = len([l for l in out.splitlines() if l.strip()])
     log(f"Installed apps on site: {n}", "g" if n >= 15 else "y")
-    for url in (f"http://127.0.0.1:{http_port}/", f"http://127.0.0.1:{http_port}/login",
-                f"http://127.0.0.1:{get_bench_port(bdir)}/api/method/ping"):
+    for url in (f"http://127.0.0.1:{http_port}/", f"http://127.0.0.1:{http_port}/login"):
         rc, out = run(f"curl -s -o /dev/null -w '%{{http_code}}' -m 10 {url}", capture=True, check=False)
         code = out.strip().splitlines()[-1] if out.strip() else "000"
         log(f"  {url} → HTTP {code}", "g" if code.startswith(("2", "3")) else "r")
+    # frappe resolves the site by Host header — 127.0.0.1 alone gives a
+    # legit "site does not exist" 404, so pass the site name explicitly.
+    rc, out = run(f"curl -s -H 'Host: {site}' -o /dev/null -w '%{{http_code}}' -m 10 "
+                  f"http://127.0.0.1:{get_bench_port(bdir)}/api/method/ping",
+                  capture=True, check=False)
+    code = out.strip().splitlines()[-1] if out.strip() else "000"
+    log(f"  http://127.0.0.1:{get_bench_port(bdir)}/api/method/ping → HTTP {code}",
+        "g" if code.startswith(("2", "3")) else "r")
 
 
 def get_bench_port(bdir):
