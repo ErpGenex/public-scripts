@@ -943,6 +943,106 @@ def setup_production(site, http_port):
     log("Production services configured", "g")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# N8N (optional — --with-n8n)
+# ─────────────────────────────────────────────────────────────────────────────
+# n8n 2.x requires Node >= 24 while Frappe bench runs on Node 20 — so n8n gets
+# its own isolated Node under /opt/node24 and a dedicated system user.
+
+N8N_PORT = 5678
+
+
+def _latest_node24():
+    import json
+    import urllib.request
+    try:
+        data = json.load(urllib.request.urlopen(
+            "https://nodejs.org/dist/index.json", timeout=30))
+        for r in data:
+            if r["version"].startswith("v24"):
+                return r["version"]
+    except Exception:
+        pass
+    return "v24.24.0"
+
+
+def install_n8n(site):
+    step("n8n automation platform (--with-n8n)")
+    node_ver = _latest_node24()
+    if not os.path.exists("/opt/node24/bin/node"):
+        run(f"curl -fsSL https://nodejs.org/dist/{node_ver}/"
+            f"node-{node_ver}-linux-x64.tar.xz -o /tmp/node24.tar.xz && "
+            f"mkdir -p /opt/node24 && tar -xJf /tmp/node24.tar.xz "
+            f"-C /opt/node24 --strip-components=1 && rm /tmp/node24.tar.xz")
+        log(f"Node {node_ver} → /opt/node24", "g")
+    else:
+        log("Node 24 already present in /opt/node24", "g")
+    # PATH must put /opt/node24/bin first so npm's env-node resolves to v24 —
+    # otherwise install scripts compile native modules (isolated-vm) against
+    # the system Node 20 and fail.
+    npm_scripts = ("isolated-vm,sqlite3,cpu-features,ssh2,protobufjs,"
+                   "msgpackr-extract,@parcel/watcher,"
+                   "@sentry/node-native-stacktrace,@sentry/node-cpu-profiler,"
+                   "@confluentinc/kafka-javascript,oracledb,agent-browser")
+    ok = run_soft(
+        f"export PATH=/opt/node24/bin:$PATH && "
+        f"npm install -g n8n@latest "
+        f"--allow-scripts={npm_scripts}")
+    if not ok or not os.path.exists("/opt/node24/bin/n8n"):
+        log("WARNING: n8n install failed — ERPGenex site is unaffected", "y")
+        return
+    run_soft("id n8n 2>/dev/null || useradd -r -m -d /var/lib/n8n "
+             "-s /usr/sbin/nologin n8n")
+    run(f"mkdir -p /var/lib/n8n/.n8n && chown -R n8n:n8n /var/lib/n8n")
+    unit = f"""[Unit]
+Description=n8n Workflow Automation
+After=network.target
+
+[Service]
+Type=simple
+User=n8n
+Environment=NODE_ENV=production
+Environment=N8N_HOST=0.0.0.0
+Environment=N8N_PORT={N8N_PORT}
+Environment=GENERIC_TIMEZONE=Africa/Cairo
+ExecStart=/opt/node24/bin/node /opt/node24/lib/node_modules/n8n/bin/n8n start
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+"""
+    with open("/etc/systemd/system/n8n.service", "w") as f:
+        f.write(unit)
+    run("systemctl daemon-reload && systemctl enable --now n8n")
+    # Point the omnexa_n8n_bridge app at the local instance (if installed)
+    bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
+    if os.path.isdir(f"{bdir}/apps/omnexa_n8n_bridge"):
+        for field, value in (("base_url", f"http://127.0.0.1:{N8N_PORT}"),
+                             ("connection_mode", "Local"),
+                             ("enabled", "1")):
+            run_soft(
+                f"bench --site {site} execute frappe.client.set_value "
+                f"--kwargs '{{\"doctype\": \"N8N Bridge Settings\", "
+                f"\"name\": \"N8N Bridge Settings\", \"fieldname\": \"{field}\", "
+                f"\"value\": \"{value}\"}}'",
+                user=BENCH_USER, cwd=bdir)
+    # Health check with retries — first boot runs migrations
+    for _ in range(12):
+        rc, out = run(f"curl -s -o /dev/null -w '%{{http_code}}' -m 5 "
+                      f"http://127.0.0.1:{N8N_PORT}/healthz",
+                      capture=True, check=False)
+        if out.strip().endswith("200"):
+            log(f"n8n healthy on :{N8N_PORT}", "g")
+            log(f"  UI: http://<server-ip>:{N8N_PORT}/  (create owner account "
+                f"on first visit, then add its API key in ERPGenex → "
+                f"N8N Bridge Settings)", "g")
+            return
+        time.sleep(10)
+    log("WARNING: n8n did not become healthy — check `journalctl -u n8n`",
+        "y")
+
+
 def verify(site, http_port):
     step("Verification")
     bdir = f"/home/{BENCH_USER}/{BENCH_DIRNAME}"
@@ -1000,6 +1100,9 @@ def main():
     ap.add_argument("--company-currency", default="", help="e.g. EGP, USD, SAR")
     ap.add_argument("--company-country", default="",
                     help="Country doctype name, e.g. Egypt, Saudi Arabia")
+    ap.add_argument("--with-n8n", action="store_true",
+                    help="also install the n8n automation platform (Node 24 + "
+                         "systemd service on :5678)")
     args = ap.parse_args()
 
     global COMPANY_NAME, COMPANY_ABBR, COMPANY_CURRENCY, COMPANY_COUNTRY
@@ -1037,6 +1140,8 @@ def main():
     install_site_apps(args.site_name)
     finalize_site(args.site_name)
     setup_production(args.site_name, args.http_port)
+    if args.with_n8n:
+        install_n8n(args.site_name)
     verify(args.site_name, args.http_port)
 
     ip = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
