@@ -63,6 +63,13 @@ BENCH_USER = "frappeuser"
 BENCH_DIRNAME = "frappe-bench"
 MYSQL_ADMIN_USER = "erpgenex"
 
+# Default company created during finalize_site (headless installs skip the
+# setup wizard). Overridable via CLI args in main().
+COMPANY_NAME = "ERPGenex"
+COMPANY_ABBR = "EG"
+COMPANY_CURRENCY = "EGP"
+COMPANY_COUNTRY = "Egypt"
+
 # ─────────────────────────────────────────────────────────────────────────────
 # LOGGING / SHELL HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
@@ -870,15 +877,18 @@ def finalize_site(site):
         user=BENCH_USER, cwd=bdir)
     # The setup wizard normally creates the first Company; since installs run
     # headless, Settings → Company stays empty and nothing can transact.
-    # Create a default company and make it the global default.
+    # Create a default company and make it the global default. `country` is a
+    # Link to the Country doctype (plain name, e.g. "Egypt") and
+    # enable_branches triggers omnexa_core's head-office Branch on insert.
     run_soft(
         f"bench --site {site} execute frappe.client.insert "
-        f"--kwargs '{{\"doc\": {{\"doctype\": \"Company\", \"company_name\": \"ERPGenex\", "
-        f"\"abbr\": \"EG\", \"default_currency\": \"USD\"}}}}'",
+        f"--kwargs '{{\"doc\": {{\"doctype\": \"Company\", \"company_name\": \"{COMPANY_NAME}\", "
+        f"\"abbr\": \"{COMPANY_ABBR}\", \"default_currency\": \"{COMPANY_CURRENCY}\", "
+        f"\"country\": \"{COMPANY_COUNTRY}\", \"enable_branches\": 1}}}}'",
         user=BENCH_USER, cwd=bdir)
     run_soft(
         f"bench --site {site} execute frappe.db.set_default "
-        f"--kwargs '{{\"key\": \"company\", \"val\": \"EG\"}}'",
+        f"--kwargs '{{\"key\": \"company\", \"val\": \"{COMPANY_ABBR}\"}}'",
         user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} scheduler enable", user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} scheduler resume", user=BENCH_USER, cwd=bdir)
@@ -984,7 +994,18 @@ def main():
     ap.add_argument("--mysql-password", default="", help="MariaDB admin password (blank = auto)")
     ap.add_argument("--http-port", type=int, default=80)
     ap.add_argument("--bench-dir", default=BENCH_DIRNAME)
+    ap.add_argument("--company-name", default="", help="default company name")
+    ap.add_argument("--company-abbr", default="", help="default company abbreviation")
+    ap.add_argument("--company-currency", default="", help="e.g. EGP, USD, SAR")
+    ap.add_argument("--company-country", default="",
+                    help="Country doctype name, e.g. Egypt, Saudi Arabia")
     args = ap.parse_args()
+
+    global COMPANY_NAME, COMPANY_ABBR, COMPANY_CURRENCY, COMPANY_COUNTRY
+    COMPANY_NAME = args.company_name or COMPANY_NAME
+    COMPANY_ABBR = args.company_abbr or COMPANY_ABBR
+    COMPANY_CURRENCY = args.company_currency or COMPANY_CURRENCY
+    COMPANY_COUNTRY = args.company_country or COMPANY_COUNTRY
 
     BENCH_DIRNAME = args.bench_dir
     # Token is optional: all core apps are public except erpgenex_maintenance_core.
