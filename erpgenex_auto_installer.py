@@ -866,6 +866,13 @@ def setup_production(site, http_port):
     time.sleep(1)
     # bench setup production must run with sudo; passwordless sudo is configured
     run(f"yes | sudo bench setup production {BENCH_USER}", user=BENCH_USER, cwd=bdir)
+    # bench setup production does not always leave the supervisor conf
+    # linked into /etc/supervisor/conf.d (e.g. when a stale symlink was
+    # cleaned moments earlier) — without it supervisor manages nothing
+    # and nginx returns 502. Ensure the link exists explicitly.
+    sup_conf = f"{bdir}/config/supervisor.conf"
+    if os.path.exists(sup_conf):
+        run_soft(f"ln -sf {sup_conf} /etc/supervisor/conf.d/{BENCH_DIRNAME}.conf")
     # set-nginx-port prompts y/N when nginx conf already exists — feed yes
     run_soft(f"yes | bench set-nginx-port {site} {http_port}", user=BENCH_USER, cwd=bdir)
     run("nginx -t && systemctl reload nginx && systemctl enable nginx")
@@ -884,18 +891,28 @@ def verify(site, http_port):
     rc, out = run(f"bench --site {site} list-apps", user=BENCH_USER, cwd=bdir, capture=True, check=False)
     n = len([l for l in out.splitlines() if l.strip()])
     log(f"Installed apps on site: {n}", "g" if n >= 15 else "y")
-    for url in (f"http://127.0.0.1:{http_port}/", f"http://127.0.0.1:{http_port}/login"):
-        rc, out = run(f"curl -s -o /dev/null -w '%{{http_code}}' -m 10 {url}", capture=True, check=False)
-        code = out.strip().splitlines()[-1] if out.strip() else "000"
+    # gunicorn/socketio need ~30-60s to boot after supervisor start —
+    # retry each URL a few times before declaring failure.
+    def http_code(url, host=None):
+        hdr = f"-H 'Host: {host}' " if host else ""
+        rc, out = run(f"curl -s -o /dev/null -w '%{{http_code}}' -m 10 {hdr}{url}",
+                      capture=True, check=False)
+        return out.strip().splitlines()[-1] if out.strip() else "000"
+
+    for attempt in range(6):
+        codes = {url: http_code(url) for url in
+                 (f"http://127.0.0.1:{http_port}/", f"http://127.0.0.1:{http_port}/login")}
+        ping = http_code(f"http://127.0.0.1:{get_bench_port(bdir)}/api/method/ping",
+                         host=site)
+        if all(c.startswith(("2", "3")) for c in codes.values()) and ping.startswith(("2", "3")):
+            break
+        time.sleep(15)
+    for url, code in codes.items():
         log(f"  {url} → HTTP {code}", "g" if code.startswith(("2", "3")) else "r")
     # frappe resolves the site by Host header — 127.0.0.1 alone gives a
     # legit "site does not exist" 404, so pass the site name explicitly.
-    rc, out = run(f"curl -s -H 'Host: {site}' -o /dev/null -w '%{{http_code}}' -m 10 "
-                  f"http://127.0.0.1:{get_bench_port(bdir)}/api/method/ping",
-                  capture=True, check=False)
-    code = out.strip().splitlines()[-1] if out.strip() else "000"
-    log(f"  http://127.0.0.1:{get_bench_port(bdir)}/api/method/ping → HTTP {code}",
-        "g" if code.startswith(("2", "3")) else "r")
+    log(f"  http://127.0.0.1:{get_bench_port(bdir)}/api/method/ping → HTTP {ping}",
+        "g" if ping.startswith(("2", "3")) else "r")
 
 
 def get_bench_port(bdir):
