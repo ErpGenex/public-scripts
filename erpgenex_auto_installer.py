@@ -50,6 +50,7 @@ CORE_APPS = [
     "omnexa_hr",
     "omnexa_intelligence_core",
     "omnexa_projects_pm",
+    "omnexa_construction",  # provides BOQ Item/WBS — core doctypes link to it
     "omnexa_ai_employee",
     "omnexa_statutory_audit",
     "omnexa_theme_manager",
