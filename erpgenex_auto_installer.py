@@ -868,6 +868,18 @@ def finalize_site(site):
         f"bench --site {site} execute frappe.db.set_default "
         f"--kwargs '{{\"key\": \"desktop:home_page\", \"val\": \"workspace\"}}'",
         user=BENCH_USER, cwd=bdir)
+    # The setup wizard normally creates the first Company; since installs run
+    # headless, Settings → Company stays empty and nothing can transact.
+    # Create a default company and make it the global default.
+    run_soft(
+        f"bench --site {site} execute frappe.client.insert "
+        f"--kwargs '{{\"doc\": {{\"doctype\": \"Company\", \"company_name\": \"ERPGenex\", "
+        f"\"abbr\": \"EG\", \"default_currency\": \"USD\"}}}}'",
+        user=BENCH_USER, cwd=bdir)
+    run_soft(
+        f"bench --site {site} execute frappe.db.set_default "
+        f"--kwargs '{{\"key\": \"company\", \"val\": \"EG\"}}'",
+        user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} scheduler enable", user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} scheduler resume", user=BENCH_USER, cwd=bdir)
     run_soft(f"bench --site {site} set-config enable_scheduler 1", user=BENCH_USER, cwd=bdir)
