@@ -39,6 +39,12 @@ sudo systemctl restart ssh
 curl -fsSL https://raw.githubusercontent.com/ErpGenex/public-scripts/main/erpgenex_auto_installer.py -o /root/installer.py && python3 /root/installer.py
 ```
 
+**مع أتمتة n8n** (اختياري — يثبّت منصة n8n على المنفذ 5678):
+
+```bash
+python3 /root/installer.py --with-n8n
+```
+
 المثبّت يقوم تلقائياً بكل شيء:
 
 - تثبيت جميع المتطلبات (Python, Node.js, MariaDB, Redis, Nginx...)
